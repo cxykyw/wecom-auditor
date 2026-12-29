@@ -1,0 +1,10 @@
+.venv/
+data/
+logs/
+reference/
+config/local.yaml
+_tmp_*.py
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store

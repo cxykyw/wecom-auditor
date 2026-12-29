@@ -1,0 +1,13 @@
+SQLAlchemy==2.1.10
+pydantic==2.14.4
+PyYAML==6.0.5
+openpyxl==3.1.5
+pypdf==7.4.2
+python-docx==1.2.0
+python-pptx==1.0.2
+reportlab==5.2.0
+Pillow==13.0.0
+
+; macOS 只读窗口/辅助功能诊断（非 Mac 平台忽略）
+pyobjc-framework-Quartz==13.1; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices==13.1; sys_platform == "darwin"

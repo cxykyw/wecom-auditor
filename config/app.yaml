@@ -1,0 +1,61 @@
+app:
+  name: wecom-auditor
+  timezone: Asia/Shanghai
+  data_dir: ./data
+  log_level: INFO
+
+source:
+  adapter: mock_wecom
+  access_scope: current_user_visible_only
+  read_only: true
+  page_size: 3
+
+automation:
+  action_timeout_sec: 15
+  max_retry_per_step: 3
+  retry_backoff_sec: 0.4
+  screenshot_on_failure: true
+  rpa_concurrency: 1
+  simulate_action_delay_ms: 120
+
+ingestion:
+  max_archive_depth: 5
+  max_files_per_approval: 2000
+  max_single_file_mb: 100
+  max_unpacked_per_approval_mb: 500
+  max_compression_ratio: 200
+  allow_password_archive: false
+  execute_macros: false
+
+ocr:
+  provider: tesseract_local
+  tesseract_bin: /opt/homebrew/bin/tesseract
+  pdftoppm_bin: /opt/homebrew/bin/pdftoppm
+  tessdata_dir: ./vendor/tessdata
+  languages: chi_sim+eng
+  low_confidence_threshold: 0.72
+  min_pdf_text_chars: 12
+  timeout_sec: 90
+
+audit:
+  currency_default: CNY
+  amount_tolerance: "0.01"
+  auto_approve_or_reject: false
+  rules_file: ./config/rules.yaml
+  buyer_title_keywords: ["示例科技", "公司"]
+
+report:
+  format: xlsx
+  include_evidence_index: true
+
+# AI 辅助复核：OpenAI 兼容接口（自动触发，后台生成建议；规则结论仍由本地代码计算）。
+ai_assist:
+  enabled: true
+  auto: true
+  base_url: "https://api.openai.com/v1"
+  model: "kimi-k3.2-flash"
+  api_key: ""
+  api_key_env: "AUDITOR_LLM_API_KEY"
+  timeout_sec: 90
+  max_chars_per_doc: 2200
+  max_total_chars: 9000

@@ -1,0 +1,9 @@
+[project]
+name = "wecom-auditor-mvp"
+version = "0.1.0"
+description = "企业微信审批自动化采集与核验平台 - Mac 最小可运行 MVP"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

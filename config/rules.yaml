@@ -1,0 +1,27 @@
+version: "1.0.0"
+rules:
+  ATTACHMENT_REQUIRED:
+    enabled: true
+    version: "1.0.0"
+    required_keywords:
+      费用报销: ["发票", "票据", "invoice"]
+      采购申请: ["报价", "清单", "quote"]
+      出差申请: []
+  AMOUNT_MATCH:
+    enabled: true
+    version: "1.0.1"
+    tolerance: "0.01"
+  INVOICE_FIELDS:
+    enabled: true
+    version: "1.0.0"
+    low_confidence_threshold: 0.72
+  DUPLICATE_VOUCHER:
+    enabled: true
+    version: "1.0.0"
+  CROSS_FILE_AMOUNT:
+    enabled: true
+    version: "1.0.0"
+    tolerance: "0.01"
+  FILE_SECURITY:
+    enabled: true
+    version: "1.0.0"

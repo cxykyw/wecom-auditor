@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+
+def parse_money(value: Any) -> Decimal | None:
+    if value is None:
+        return None
+    s = str(value).replace(",", "").replace("¥", "").replace("￥", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        return Decimal(m.group(0)).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return None
+
+
+def fmt_money(d: Decimal | None) -> str:
+    return f"{d:.2f}" if d is not None else ""
+
+
+def normalize_invoice_no(raw: str) -> str:
+    return re.sub(r"\s+", "", raw or "").upper()
+
+
+def normalize_date(raw: str) -> str:
+    s = re.sub(r"\s+", "", raw or "")
+    m = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", s)
+    if m:
+        y, mo, d = map(int, m.groups())
+        return f"{y:04d}-{mo:02d}-{d:02d}"
+    m = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
+    if m:
+        y, mo, d = map(int, m.groups())
+        try:
+            datetime(y, mo, d)
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+        except ValueError:
+            return ""
+    return ""
+
+
+MONEY_TAIL = r"[:：]?[¥￥]?([0-9][0-9,]*\.\d{1,2})"
+
+
+def extract_candidates_from_blocks(
+    blocks: list[dict],
+    *,
+    locator_prefix: str,
+    page_index: int = 0,
+    evidence_file: str = "",
+    confidence_default: float = 1.0,
+) -> list[dict]:
+    """从文本行提取字段候选；保留原始行、规范化值、置信度和坐标证据。"""
+    found: list[dict] = []
+
+    def add(name: str, raw: str, norm: str, conf: float, block: dict, locator: str):
+        found.append(
+            {
+                "field_name": name,
+                "raw_value": raw,
+                "normalized_value": norm,
+                "confidence": round(conf, 4),
+                "source_locator": locator,
+                "excerpt": block.get("text", "")[:200],
+                "evidence_file": evidence_file or block.get("evidence_file", ""),
+                "bbox": block.get("bbox") or [],
+            }
+        )
+
+    for idx, block in enumerate(blocks):
+        raw_text = block.get("text", "")
+        compact = re.sub(r"\s+", "", raw_text)
+        if not compact:
+            continue
+        conf = float(block.get("confidence", confidence_default))
+        loc = block.get("locator") or f"{locator_prefix} 文本块#{idx + 1}"
+
+        m = re.search(r"(?:发票号码|票据号码)[:：]?(\d{8,20})", compact)
+        if m:
+            add("invoice_no", m.group(1), normalize_invoice_no(m.group(1)), conf, block, loc)
+
+        m = re.search(r"开票日期[:：]?(\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", compact)
+        if m:
+            norm = normalize_date(m.group(1))
+            add("invoice_date", m.group(1), norm or m.group(1), conf, block, loc)
+
+        m = re.search(r"价税合计[^¥￥\d]{0,14}" + MONEY_TAIL, compact)
+        if m:
+            norm = fmt_money(parse_money(m.group(1)))
+            add("invoice_total", m.group(1), norm, conf, block, loc)
+
+        m = re.search(r"(?:报价总额|报价合计|含税总价|采购总额|清单合计|报价金额)" + MONEY_TAIL, compact)
+        if m:
+            norm = fmt_money(parse_money(m.group(1)))
+            add("quote_total", m.group(1), norm, conf, block, loc)
+
+        m = re.search(r"(?:报销金额|申请金额|费用合计)" + MONEY_TAIL, compact)
+        if m:
+            norm = fmt_money(parse_money(m.group(1)))
+            add("form_amount_ref", m.group(1), norm, conf, block, loc)
+
+        m = re.search(r"(?:购买方名称|购方名称|购买方)[:：]?([^\s:：]{4,60})", compact)
+        if m and not any(k in m.group(1) for k in ("统一社会信用", "纳税人识别", "价税合计")):
+            title = m.group(1)
+            add("buyer_title", title, title, conf, block, loc)
+
+    return found
+
+
+def dedupe_fields(fields: list[dict]) -> list[dict]:
+    seen = set()
+    out = []
+    for f in fields:
+        key = (f["field_name"], f["normalized_value"], f.get("source_locator", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out
+
+
+CJK_COMPANY = r"[\u4e00-\u9fa5()（）]{4,36}有限公司"
+
+
+def supplement_invoice_candidates(
+    blocks: list[dict],
+    existing: list[dict],
+    filename: str = "",
+) -> list[dict]:
+    """补齐数电票/客票「标签与数值分行」或 OCR 稀疏文本下的发票要素候选。
+
+    仅对具备发票特征（含“发票”字样或 20 位全电发票号码）的文档生效；
+    invoice_total 只在同时识别到 20 位发票号码时补充，避免把行程报销明细表误计为发票。
+    """
+    clean: list[tuple[dict, str]] = []
+    seen_lines: set[str] = set()
+    for b in blocks:
+        c = re.sub(r"\s+", "", b.get("text", ""))
+        if c and c not in seen_lines:
+            seen_lines.add(c)
+            clean.append((b, c))
+    if not clean:
+        return []
+    joined = " ".join(c for _, c in clean)
+    inv_no_m = re.search(r"(?<!\d)(2\d{19})(?!\d)", joined)
+    if "发票" not in joined and not inv_no_m:
+        return []
+
+    out: list[dict] = []
+
+    def present(name: str) -> bool:
+        return any(c.get("field_name") == name and str(c.get("normalized_value") or "").strip() for c in existing + out)
+
+    def block_for(fragment: str, fallback_block: dict | None = None) -> dict:
+        if fragment:
+            for b, c in clean:
+                if fragment in c:
+                    return b
+        if fallback_block is not None:
+            return fallback_block
+        return clean[0][0]
+
+    def add(name: str, raw: str, norm: str, block: dict, conf: float | None = None):
+        if not norm or present(name):
+            return
+        c_val = float(block.get("confidence", 1.0)) if conf is None else conf
+        if name == "invoice_no" and re.fullmatch(r"2\d{19}", norm):
+            c_val = max(c_val, 0.92)
+        out.append(
+            {
+                "field_name": name,
+                "raw_value": raw,
+                "normalized_value": norm,
+                "confidence": round(min(max(c_val, 0.5), 1.0), 4),
+                "source_locator": block.get("locator") or "全文补充匹配",
+                "excerpt": (block.get("text") or "")[:200],
+                "evidence_file": block.get("evidence_file", ""),
+                "bbox": block.get("bbox") or [],
+            }
+        )
+
+    if not present("invoice_no") and inv_no_m:
+        no = inv_no_m.group(1)
+        add("invoice_no", no, normalize_invoice_no(no), block_for(no))
+
+    if not present("invoice_date"):
+        m = re.search(r"(?:开票日期|填开日期)[:：]?(\d{4}年\d{1,2}月\d{1,2}日)", joined)
+        if not m:
+            m = re.search(r"(\d{4}年\d{1,2}月\d{1,2}日)", joined)
+        if m:
+            norm_d = normalize_date(m.group(1))
+            if norm_d:
+                add("invoice_date", m.group(1), norm_d, block_for(m.group(1)))
+
+    if not present("buyer_title"):
+        buyer = ""
+        buyer_block = None
+        for b, c in clean:
+            m = re.search(r"名称[:：](" + CJK_COMPANY + r")", c)
+            if m:
+                cand_name = m.group(1)
+                if cand_name.count("(") == cand_name.count(")") and cand_name.count("（") == cand_name.count("）"):
+                    buyer, buyer_block = cand_name, b
+                    break
+        if not buyer:
+            for b, c in clean:
+                m = re.search(CJK_COMPANY, c)
+                if m:
+                    cand_name = m.group(0)
+                    if (
+                        cand_name.count("(") == cand_name.count(")")
+                        and cand_name.count("（") == cand_name.count("）")
+                        and len(re.sub(r"[()（）]", "", cand_name)) >= 6
+                    ):
+                        buyer, buyer_block = cand_name, b
+                        break
+        if buyer and buyer_block is not None:
+            add("buyer_title", buyer, buyer, buyer_block)
+
+    has_invoice_no = present("invoice_no") or bool(inv_no_m)
+    if not present("invoice_total") and has_invoice_no:
+        amt_raw = ""
+        amt_block = None
+        m = re.search(r"圆[\u4e00-\u9fa5]{0,10}[¥￥]([0-9]{1,7}[.,][0-9]{1,2})", joined)
+        if m:
+            amt_raw = m.group(1)
+            amt_block = block_for("¥" + amt_raw) if block_for("¥" + amt_raw) != clean[0][0] else block_for(amt_raw.replace(",", ""))
+        if not amt_raw:
+            m = re.search(r"([0-9]{1,7}\.[0-9]{2})[¥￥][\u4e00-\u9fa5]{2,20}圆", joined)
+            if m:
+                amt_raw, amt_block = m.group(1), block_for(amt_raw)
+        if not amt_raw and "CNY" in joined and ("电子客票" in joined or "行程单" in filename or "行程单" in joined):
+            vals = list(re.finditer(r"CNY([0-9]+(?:\.[0-9]{1,2})?)", joined))
+            if vals:
+                # 航空行程单分行/稀疏 OCR 会把票价与机建、燃油、税费拆开，票价总额取最大 CNY 值。
+                best = max(vals, key=lambda m: parse_money(m.group(1)) or Decimal("0"))
+                amt_raw = best.group(1)
+                amt_block = block_for("CNY" + amt_raw)
+        if not amt_raw:
+            m = re.search(r"(?:票价|标价)[:：]?[¥￥羊]?([0-9]{1,5}[.,][0-9]{2})", joined)
+            if m:
+                amt_raw, amt_block = m.group(1), block_for(m.group(1))
+        if amt_raw:
+            # parse_money 会去掉逗号（千分位），此处逗号系小数点（如 94,50），先替换为小数点。
+            norm_amt = fmt_money(parse_money(amt_raw.replace(",", ".")))
+            fb = amt_block or block_for(amt_raw) or clean[0][0]
+            # 若块内同时含「票价/价税」标签但置信度更高，优先使用含金额的块证据。
+            add("invoice_total", amt_raw, norm_amt, fb)
+
+    return out

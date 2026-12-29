@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>审批核验</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">审</div>
+      <div class="brand-title">审批核验</div>
+    </div>
+    <nav class="nav-tabs">
+      <button class="nav-tab active" data-page="workbench" onclick="switchPage('workbench')">工作台</button>
+      <button class="nav-tab" data-page="sim" style="display:none" onclick="switchPage('sim')">模拟演示</button>
+      <button class="nav-tab" data-page="import" style="display:none" onclick="switchPage('import')">导入材料</button>
+      <button class="nav-tab" data-page="runs" onclick="switchPage('runs')">运行记录</button>
+    </nav>
+  </header>
+
+  <main class="main">
+    <!-- 工作台 -->
+    <section id="page-workbench" class="page active">
+      <!-- 保留给原脚本读写的内部节点，不在界面展示 -->
+      <div style="display:none" aria-hidden="true">
+        <span id="runnerPhase"></span><span id="runnerAction"></span><span id="runnerCounter"></span>
+        <div id="progressBar"></div>
+        <button id="btnStartRun"></button><button id="btnInterruptRun"></button><button id="btnResumeRun"></button>
+        <b id="kpiTotal"></b><b id="kpiMismatch"></b><b id="kpiReview"></b><b id="kpiPass"></b><b id="kpiReviewed"></b>
+        <span id="kpiCleanSub"></span>
+        <input type="hidden" id="reviewerName" value="胖鱼儿" />
+      </div>
+
+      <div class="wb-min-bar">
+        <select id="runSelect" class="wb-run-select" onchange="onRunSelectChange()"></select>
+        <div class="wb-bar-actions">
+          <span id="fetchStatus" class="wb-fetch-status"></span>
+          <button id="btnFetchLive" class="wb-fetch-btn" onclick="startLiveFetch()">开始抓取</button>
+          <button id="btnReport" class="wb-export-btn" onclick="downloadReport()">导出 Excel</button>
+        </div>
+      </div>
+
+      <div class="workbench-grid">
+        <aside class="card list-panel">
+          <div class="list-toolbar">
+            <input id="approvalSearch" class="input" placeholder="搜索申请人 / 编号" oninput="onSearchInput()" />
+            <div class="filter-pills">
+              <button class="fp active" data-filter="all" onclick="setFilter('all', this)">全部</button>
+              <button class="fp" data-filter="exception" onclick="setFilter('exception', this)">异常</button>
+              <button class="fp" data-filter="review" onclick="setFilter('review', this)">待复核</button>
+            </div>
+          </div>
+          <div id="approvalList" class="approval-list"></div>
+        </aside>
+
+        <section class="card detail-panel">
+          <div id="approvalDetailHeader" class="detail-header empty-state">请选择左侧一条审批</div>
+          <div class="detail-tabs" id="detailTabs">
+            <button class="dtab active" data-dtab="detail" onclick="switchDetailTab('detail')">审批详情</button>
+            <button class="dtab" data-dtab="findings" onclick="switchDetailTab('findings')">复核</button>
+          </div>
+          <div id="detailBody" class="detail-body"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- 模拟企业微信 -->
+    <section id="page-sim" class="page">
+      <div class="sim-intro">
+        <div>
+          <h2>模拟企业微信客户端 · 审批列表与详情</h2>
+          <p>用于在 Mac 上演示「用户已登录会话中的只读审批界面」。上方平台适配器通过统一 Adapter 接口分页、打开详情、校验审批编号并下载附件。</p>
+        </div>
+        <span class="pill pill-safe">数据源：12 条合成审批 · 非真实企业微信</span>
+      </div>
+      <div class="wecom-window">
+        <div class="wc-titlebar">
+          <div class="wc-dots"><span></span><span></span><span></span></div>
+          <div class="wc-title">企业微信 · 审批（模拟客户端）</div>
+          <div class="wc-account">当前登录：王主管（已登录）</div>
+        </div>
+        <div id="simAutomationBanner" class="sim-banner" style="display:none"></div>
+        <div class="wc-body">
+          <aside class="wc-rail">
+            <div class="wc-avatar">企</div>
+            <div class="wc-nav-item">消息</div>
+            <div class="wc-nav-item">通讯录</div>
+            <div class="wc-nav-item">工作台</div>
+            <div class="wc-nav-item active">审批</div>
+            <div class="wc-nav-item">文档</div>
+            <div class="wc-nav-item">微盘</div>
+          </aside>
+          <div class="wc-main">
+            <div class="wc-subtabs"><span class="active">全部审批</span><span>我收到的</span><span>抄送给我的</span><span>我发起的</span></div>
+            <div class="wc-toolbar">
+              <input id="simSearch" class="input" placeholder="搜索审批编号 / 申请人 / 类型" onkeydown="if(event.key==='Enter'){state.simPage=1;loadSimList();}" />
+              <button class="btn btn-wecom" onclick="state.simPage=1;loadSimList()">搜索</button>
+              <button class="btn btn-outline" onclick="simRefresh()">刷新列表</button>
+            </div>
+            <table class="table wc-table">
+              <thead><tr><th>审批编号</th><th>类型</th><th>申请人</th><th>部门</th><th>金额/预算</th><th>审批状态</th><th>附件</th><th>操作</th></tr></thead>
+              <tbody id="simTableBody"></tbody>
+            </table>
+            <div class="wc-pagination">
+              <span id="simPageInfo">共 0 条</span>
+              <div>
+                <button id="btnSimPrev" class="btn btn-sm btn-outline" onclick="simPageMove(-1)">上一页</button>
+                <button id="btnSimNext" class="btn btn-sm btn-outline" onclick="simPageMove(1)">下一页</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 导入真实材料 -->
+    <section id="page-import" class="page">
+      <div class="card mac-bridge-card">
+        <div class="mac-bridge-head">
+          <div>
+            <h2 style="margin-bottom:4px">连接本机真实企业微信（Mac 只读桥接）</h2>
+            <div class="muted small">不绕过登录、不注入进程、不读取接口令牌；只用 macOS 官方窗口/截图/OCR 与辅助功能接口，权限完全由你在系统设置中授予。</div>
+          </div>
+          <button class="btn btn-sm btn-outline" onclick="refreshMacStatus()">刷新权限状态</button>
+        </div>
+        <div id="macWecomStatusBadges" class="mac-status-badges">检测中…</div>
+        <div class="mac-actions">
+          <button class="btn btn-wecom" onclick="captureWecomOcr()">📸 截取当前企业微信窗口并 OCR</button>
+          <label class="btn btn-primary" style="margin:0">🖼 上传审批单截图识别（免权限）
+            <input type="file" accept="image/png,image/jpeg" style="display:none" onchange="uploadFormShotOcr(this)" />
+          </label>
+          <button class="btn btn-outline" onclick="macPermission('ax_prompt')">触发辅助功能授权</button>
+          <button class="btn btn-outline" onclick="macPermission('screen_prompt')">请求屏幕录制权限</button>
+          <button class="btn btn-outline" onclick="macPermission('settings_ax')">打开辅助功能设置</button>
+          <button class="btn btn-outline" onclick="dumpAxTree()">导出真实控件树 JSON</button>
+        </div>
+        <div class="muted small" style="margin-top:9px">Mac 使用提示：用系统自带 <b>Cmd + Shift + 4</b> 框选企业微信「审批详情」区域截图（保存到桌面），再点上方「上传审批单截图识别」，即可免权限把真实审批表单 OCR 回填到下方表单，连同发票附件一起核验。截图时请尽量包含清晰标签和金额数字。</div>
+        <div id="formShotPreview" class="ocr-preview" style="display:none"></div>
+      </div>
+
+      <div class="import-layout" style="margin-top:16px">
+        <div class="card import-card">
+          <h2>导入真实审批材料（本机文件 / 手动导出的票据）</h2>
+          <p class="muted">适用于你现在在 Mac 上测试真实票据：从企业微信手动导出审批单 PDF、发票图片或压缩包后，在这里填入表单金额，平台会走同一套下载校验、解压、OCR、规则和报告流水线。</p>
+          <form id="importForm" onsubmit="submitLocalImport(event)">
+            <div class="form-grid">
+              <label>审批类型
+                <select id="impType" class="input">
+                  <option value="费用报销">费用报销</option>
+                  <option value="采购申请">采购申请</option>
+                  <option value="出差申请">出差申请</option>
+                </select>
+              </label>
+              <label>审批编号（留空自动生成）
+                <input id="impExtId" class="input" placeholder="例如 BX-REAL-001" />
+              </label>
+              <label>申请人
+                <input id="impApplicant" class="input" value="胖鱼儿" />
+              </label>
+              <label>部门
+                <input id="impDept" class="input" value="法务/合规" />
+              </label>
+              <label>申请金额 / 预算（元）
+                <input id="impAmount" class="input" type="text" placeholder="例如 2580.00" required />
+              </label>
+              <label>业务审批状态
+                <select id="impStatus" class="input">
+                  <option value="审批中">审批中</option>
+                  <option value="已通过">已通过</option>
+                </select>
+              </label>
+            </div>
+            <label class="block-label">事由 / 备注
+              <textarea id="impNote" class="input" rows="2" placeholder="例如：12 月差旅交通与住宿报销"></textarea>
+            </label>
+
+            <div class="upload-zone">
+              <div class="upload-title">方式一：选择本机文件（可多选）</div>
+              <input id="impFiles" type="file" multiple />
+              <div id="impFileList" class="muted small"></div>
+            </div>
+            <div class="divider-text">或</div>
+            <label class="block-label">方式二：直接填写 Mac 上的文件夹绝对路径
+              <input id="impFolder" class="input" placeholder="/Users/kyw/Documents/某次报销材料（文件夹内所有文件都会纳入核验）" />
+            </label>
+
+            <div class="import-actions">
+              <button id="btnImportSubmit" type="submit" class="btn btn-primary">开始解析与核验</button>
+              <span class="muted small">原始文件只会复制到项目 data/raw 目录归档，不会修改或删除你的原文件。</span>
+            </div>
+          </form>
+        </div>
+        <aside class="card side-note-card">
+          <h3>MVP 支持范围与安全边界</h3>
+          <ul class="bullet-list">
+            <li><b>PDF</b>：优先提取文本层；扫描件自动用 pdftoppm 渲染 + Tesseract 中文 OCR</li>
+            <li><b>图片</b>：PNG / JPG / TIFF 本地 OCR，输出文字、置信度和像素坐标框</li>
+            <li><b>Office</b>：DOCX 正文/表格/内嵌图片、XLSX 单元格/汇总、PPTX 文本/表格</li>
+            <li><b>压缩包</b>：ZIP 递归最多 5 层；拦截 Zip Slip 路径穿越、符号链接、加密包与异常压缩比</li>
+            <li><b>伪装与脚本</b>：Magic Bytes 检测扩展名伪装；exe/bat/ps1 等只登记，<b>绝不执行</b></li>
+            <li><b>其他格式</b>：只归档并标记人工处理（7Z/RAR/旧版 Office 留作后续插件）</li>
+          </ul>
+          <div class="callout callout-warn">
+            <b>发票字段核验说明</b><br/>
+            规则会比较金额、发票号码重复、必要附件与跨文件一致性；OCR 不直接判断发票税务真伪或作废状态，低置信度一律转人工复核。
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 运行记录与说明 -->
+    <section id="page-runs" class="page">
+      <div class="runs-layout">
+        <div class="card">
+          <div class="card-title-row">
+            <h2>批次运行记录</h2>
+            <button class="btn btn-outline btn-sm" onclick="loadRuns()">刷新</button>
+          </div>
+          <table class="table">
+            <thead><tr><th>批次编号</th><th>来源</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>说明</th><th>操作</th></tr></thead>
+            <tbody id="runsTableBody"></tbody>
+          </table>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Mac 运行环境自检</h3>
+            <div id="doctorInfo" class="doctor-list">加载中…</div>
+          </div>
+          <div class="card">
+            <h3>架构边界与下一步</h3>
+            <div class="muted boundary-text">
+              <p><b>Mac 端真实企业微信如何接入？</b></p>
+              <p>当前已通过 macOS 辅助功能控件树（AX 原文）+ 详情窗口「导出 PDF」干净文本层 + 附件行原生「下载」按钮读取真实企业微信审批单（只读，不点击同意/驳回）。因 Mac 控件树与 Windows UIA 存在差异，正式大规模 RPA 驱动仍以说明书 V2.0 的 Windows 11 实机控件树验收为准。</p>
+              <p><b>本次 MVP 已经实现的架构资产（可直接复用到 Windows）：</b></p>
+              <p>DesktopDriver 与 ApprovalApplicationAdapter 双层接口、ApprovalSnapshot 等领域契约、SQLite WAL 两级状态机与检查点、下载哈希原子归档、安全 ZIP 递归、Document IR、6 类版本化规则、人工复核闭环与 Excel 报告。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>内置核验规则（配置：config/rules.yaml）</h3>
+          <table class="table">
+            <thead><tr><th>规则编号</th><th>核验内容</th><th>典型结论</th></tr></thead>
+            <tbody>
+              <tr><td><code>ATTACHMENT_REQUIRED</code></td><td>按审批类型检查必要凭证（附件名或已解析正文内容匹配）</td><td>PASS / MISSING</td></tr>
+              <tr><td><code>AMOUNT_MATCH</code></td><td>报销金额 vs 去重票据价税合计（Decimal + 容差）；采购预算 vs 报价（未识别报价单时按附件「付款金额」交叉核对）；出差预算 vs 实际费用</td><td>PASS / MISMATCH / REVIEW</td></tr>
+              <tr><td><code>INVOICE_FIELDS</code></td><td>发票号码、开票日期、购买方名称是否完整及置信度是否达标</td><td>PASS / REVIEW</td></tr>
+              <tr><td><code>DUPLICATE_VOUCHER</code></td><td>跨审批/同审批 SHA-256 文件字节重复、发票号码跨审批重复</td><td>PASS / MISMATCH</td></tr>
+              <tr><td><code>CROSS_FILE_AMOUNT</code></td><td>报价单 PDF/Word 金额 vs Excel 采购清单金额；报销说明金额 vs 表单金额</td><td>PASS / MISMATCH / NOT_APPLICABLE</td></tr>
+              <tr><td><code>FILE_SECURITY</code></td><td>扩展名伪装隔离、Zip Slip/加密/超配额拦截、不支持格式与脚本登记</td><td>PASS / REVIEW</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 模拟详情弹窗 -->
+  <div id="simDetailModal" class="modal-mask" style="display:none" onclick="if(event.target===this)this.style.display='none'">
+    <div class="modal modal-lg">
+      <div class="modal-head"><h3 id="simModalTitle">审批详情</h3><button class="modal-close" onclick="document.getElementById('simDetailModal').style.display='none'">✕</button></div>
+      <div id="simModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- 证据预览弹窗 -->
+  <div id="evidenceModal" class="modal-mask" style="display:none" onclick="if(event.target===this)this.style.display='none'">
+    <div class="modal modal-lg">
+      <div class="modal-head"><h3>证据定位与原文件预览</h3><button class="modal-close" onclick="document.getElementById('evidenceModal').style.display='none'">✕</button></div>
+      <div id="evidenceModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" style="display:none"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

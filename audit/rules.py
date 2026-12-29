@@ -1,0 +1,503 @@
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+
+from audit.normalize import fmt_money, parse_money
+from persistence.db import Approval, Attachment, AuditResult, ExtractedDocument, ExtractedField, FileNode
+
+
+@dataclass
+class Finding:
+    rule_id: str
+    rule_version: str
+    finding_key: str
+    status: str
+    severity: str
+    message: str
+    comparison: dict[str, Any] = field(default_factory=dict)
+    evidence: list[dict] = field(default_factory=list)
+
+
+class AuditContext:
+    def __init__(self, session, approval: Approval, cfg: dict, rules_cfg: dict):
+        self.s = session
+        self.approval = approval
+        self.cfg = cfg
+        self.rules_cfg = rules_cfg.get("rules", {})
+        self.low_conf = float(
+            rules_cfg.get("rules", {}).get("INVOICE_FIELDS", {}).get(
+                "low_confidence_threshold", cfg.get("ocr", {}).get("low_confidence_threshold", 0.72)
+            )
+        )
+        self.tol = Decimal(str(rules_cfg.get("rules", {}).get("AMOUNT_MATCH", {}).get("tolerance", "0.01")))
+        self.attachments = list(
+            session.scalars(select(Attachment).where(Attachment.approval_id == approval.id).order_by(Attachment.source_order)).all()
+        )
+        self.nodes = list(session.scalars(select(FileNode).where(FileNode.approval_id == approval.id)).all())
+        self.node_map = {n.id: n for n in self.nodes}
+        self.fields = list(session.scalars(select(ExtractedField).where(ExtractedField.approval_id == approval.id)).all())
+        self.docs = list(session.scalars(select(ExtractedDocument).where(ExtractedDocument.approval_id == approval.id)).all())
+        self.by_doc: dict[str, list[ExtractedField]] = defaultdict(list)
+        self.by_name: dict[str, list[ExtractedField]] = defaultdict(list)
+        for f in self.fields:
+            self.by_doc[f.document_id].append(f)
+            self.by_name[f.field_name].append(f)
+
+    def evidence_from_fields(self, fields: list[ExtractedField], limit: int = 12) -> list[dict]:
+        out = []
+        for f in fields[:limit]:
+            n = self.node_map.get(f.file_node_id)
+            prefix = n.relative_path if n else ""
+            out.append(
+                {
+                    "document_id": f.document_id,
+                    "file_node_id": f.file_node_id,
+                    "source_locator": f"{prefix} · {f.source_locator}" if prefix else f.source_locator,
+                    "excerpt": f.excerpt or f.raw_value,
+                    "file_path": f.evidence_file or (n.storage_path if n else ""),
+                    "bbox_json": f.bbox_json or "[]",
+                }
+            )
+        return out
+
+    def form_amount(self) -> Decimal | None:
+        return parse_money(self.approval.amount)
+
+
+_PAYMENT_AMOUNT_RE = re.compile(r"付款金额(?:\s*[（(]\s*元\s*[）)])?\s*[:：]?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.\d{1,2})?)\s*元?")
+
+
+def find_payment_amount_candidates(ctx: AuditContext) -> list[tuple[Decimal, list[dict]]]:
+    """从附件解析全文中提取明确的「付款金额」候选，返回 (去重金额, 证据列表)。
+
+    排除本单官方导出表单自身的「费用金额」，避免表单与表单自我比对。
+    """
+    grouped: dict[Decimal, list[dict]] = {}
+    for doc in ctx.docs:
+        n = ctx.node_map.get(doc.file_node_id)
+        if not n or not doc.full_text or "官方导出审批单" in n.relative_path:
+            continue
+        for m in _PAYMENT_AMOUNT_RE.finditer(doc.full_text):
+            val = parse_money(m.group(1).replace(",", ""))
+            if val is None:
+                continue
+            snippet = doc.full_text[max(0, m.start() - 16) : min(len(doc.full_text), m.end() + 32)].replace("\n", " ")
+            grouped.setdefault(val, []).append(
+                {
+                    "document_id": doc.id,
+                    "file_node_id": n.id,
+                    "source_locator": f"{n.relative_path} · 付款金额（{'OCR' if doc.ocr_used else '文本层'}）",
+                    "excerpt": f"…{snippet}…",
+                    "file_path": n.storage_path,
+                    "bbox_json": "[]",
+                }
+            )
+    return sorted(grouped.items(), key=lambda kv: kv[0])
+
+
+class AttachmentRequiredRule:
+    rule_id = "ATTACHMENT_REQUIRED"
+
+    def supports(self, ctx: AuditContext) -> bool:
+        return self.rule_id in ctx.rules_cfg and ctx.rules_cfg[self.rule_id].get("enabled", True)
+
+    def evaluate(self, ctx: AuditContext) -> list[Finding]:
+        rc = ctx.rules_cfg[self.rule_id]
+        ver = str(rc.get("version", "1.0.0"))
+        kw_map = rc.get("required_keywords", {})
+        kws = kw_map.get(ctx.approval.approval_type, [])
+        if not kws:
+            return [Finding(self.rule_id, ver, "required", "NOT_APPLICABLE", "INFO", "该审批类型未配置强制附件关键词，不强制拦截")]
+        names_hit = any(any(k.lower() in a.source_name.lower() for k in kws) for a in ctx.attachments)
+        content_hit = False
+        if "发票" in kws:
+            content_hit = bool(ctx.by_name.get("invoice_total") or ctx.by_name.get("invoice_no"))
+        if "报价" in kws or "清单" in kws:
+            from sqlalchemy import or_
+
+            docs_text_hit = bool(ctx.by_name.get("quote_total"))
+            content_hit = content_hit or docs_text_hit
+        if names_hit or content_hit:
+            return [
+                Finding(
+                    self.rule_id,
+                    ver,
+                    "required",
+                    "PASS",
+                    "INFO",
+                    f"已找到符合「{ctx.approval.approval_type}」要求的必要附件（附件名或正文内容匹配）",
+                    {"required_keywords": kws, "attachment_count": len(ctx.attachments)},
+                )
+            ]
+        return [
+            Finding(
+                self.rule_id,
+                ver,
+                "required",
+                "MISSING",
+                "HIGH",
+                f"缺失「{ctx.approval.approval_type}」必要凭证：附件名及已解析内容均未匹配 {(' / '.join(kws))}",
+                {"required_keywords": kws, "existing_files": [a.source_name for a in ctx.attachments]},
+            )
+        ]
+
+
+class AmountMatchRule:
+    rule_id = "AMOUNT_MATCH"
+
+    def supports(self, ctx: AuditContext) -> bool:
+        return self.rule_id in ctx.rules_cfg and ctx.rules_cfg[self.rule_id].get("enabled", True)
+
+    def evaluate(self, ctx: AuditContext) -> list[Finding]:
+        rc = ctx.rules_cfg[self.rule_id]
+        ver = str(rc.get("version", "1.0.0"))
+        tol = Decimal(str(rc.get("tolerance", str(ctx.tol))))
+        form_amt = ctx.form_amount()
+        kind = ctx.approval.approval_type
+        if form_amt is None:
+            return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", "表单金额为空或不可解析，无法比较")]
+
+        inv_fields = ctx.by_name.get("invoice_total", [])
+        if kind == "费用报销":
+            # 同一发票号码只计一次可报销金额，避免同票重复上传虚增合计。
+            by_doc_no = {}
+            for f in inv_fields:
+                doc_fields = ctx.by_doc.get(f.document_id, [])
+                no_f = next((x for x in doc_fields if x.field_name == "invoice_no"), None)
+                key = no_f.normalized_value if no_f and no_f.normalized_value else f"doc:{f.document_id}"
+                val = parse_money(f.normalized_value)
+                if val is not None and (key not in by_doc_no or f.confidence > by_doc_no[key][0].confidence):
+                    by_doc_no[key] = (f, val)
+            if not by_doc_no:
+                return [
+                    Finding(
+                        self.rule_id,
+                        ver,
+                        "amount",
+                        "REVIEW",
+                        "MEDIUM",
+                        f"未从附件中识别到价税合计金额，申请金额 ¥{fmt_money(form_amt)} 暂无法与票据比对",
+                        {"form_amount": fmt_money(form_amt)},
+                    )
+                ]
+            supported = sum((v for _, v in by_doc_no.values()), Decimal("0.00"))
+            diff = (form_amt - supported).quantize(Decimal("0.01"))
+            ev = ctx.evidence_from_fields([x[0] for x in by_doc_no.values()])
+            comp = {"form_amount": fmt_money(form_amt), "receipt_sum": fmt_money(supported), "diff": fmt_money(diff), "currency": ctx.approval.currency, "tolerance": str(tol)}
+            if abs(diff) <= tol:
+                return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与去重后票据合计 ¥{fmt_money(supported)} 一致", comp, ev)]
+            if diff > 0:
+                return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 超出可识别票据合计 ¥{fmt_money(supported)}，差额 ¥{fmt_money(diff)}", comp, ev)]
+            return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 小于票据合计 ¥{fmt_money(supported)}，可能属于部分报销，请确认口径", comp, ev)]
+
+        if kind == "采购申请":
+            quotes = ctx.by_name.get("quote_total", [])
+            if not quotes:
+                pay_cands = find_payment_amount_candidates(ctx)
+                if len(pay_cands) == 1:
+                    pay_amt, ev = pay_cands[0]
+                    diff = (form_amt - pay_amt).quantize(Decimal("0.01"))
+                    comp = {"form_amount": fmt_money(form_amt), "payment_amount": fmt_money(pay_amt), "diff": fmt_money(diff), "tolerance": str(tol)}
+                    if abs(diff) <= tol:
+                        return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与附件付款单「付款金额」¥{fmt_money(pay_amt)} 一致（附件非报价单，按付款金额交叉核对）", comp, ev)]
+                    if diff > tol:
+                        return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 高于附件付款单「付款金额」¥{fmt_money(pay_amt)}，差额 ¥{fmt_money(diff)}", comp, ev)]
+                    return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 低于附件付款单「付款金额」¥{fmt_money(pay_amt)}，请确认是否为分批/部分申请", comp, ev)]
+                if len(pay_cands) > 1:
+                    amounts = "、".join(f"¥{fmt_money(v)}" for v, _ in pay_cands)
+                    ev = [e for _, evs in pay_cands for e in evs[:1]]
+                    return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"未识别到报价单总价，且附件中出现多个不同付款金额（{amounts}），请人工确认对应关系", {"form_amount": fmt_money(form_amt), "candidates": amounts}, ev)]
+                return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"未识别到报价单总价，预算 ¥{fmt_money(form_amt)} 需人工核对", {"form_amount": fmt_money(form_amt)})]
+            best_f = max(quotes, key=lambda f: parse_money(f.normalized_value) or Decimal(0))
+            max_quote = parse_money(best_f.normalized_value) or Decimal(0)
+            diff = (max_quote - form_amt).quantize(Decimal("0.01"))
+            comp = {"budget_amount": fmt_money(form_amt), "quote_amount": fmt_money(max_quote), "diff": fmt_money(diff), "tolerance": str(tol)}
+            ev = ctx.evidence_from_fields([best_f])
+            if diff <= tol:
+                return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"采购预算 ¥{fmt_money(form_amt)} 可覆盖报价金额 ¥{fmt_money(max_quote)}", comp, ev)]
+            return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"报价金额 ¥{fmt_money(max_quote)} 超出采购预算 ¥{fmt_money(form_amt)}，差额 ¥{fmt_money(diff)}", comp, ev)]
+
+        if kind == "出差申请":
+            if not inv_fields:
+                return [Finding(self.rule_id, ver, "amount", "NOT_APPLICABLE", "INFO", "未识别到行程票据金额，预算检查不适用")]
+            total = sum((parse_money(f.normalized_value) or Decimal(0) for f in inv_fields), Decimal("0.00"))
+            comp = {"trip_budget": fmt_money(form_amt), "identified_expense": fmt_money(total), "note": "出差预算与实际费用分开判断，不强制相等"}
+            ev = ctx.evidence_from_fields(inv_fields)
+            if total <= form_amt + tol:
+                return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"已识别行程费用 ¥{fmt_money(total)} 未超出差预算 ¥{fmt_money(form_amt)}（不要求金额相等）", comp, ev)]
+            return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"已识别行程费用 ¥{fmt_money(total)} 超出出差预算 ¥{fmt_money(form_amt)}，请人工确认是否调整预算", comp, ev)]
+
+        return [Finding(self.rule_id, ver, "amount", "NOT_APPLICABLE", "INFO", f"审批类型「{kind}」未配置金额比对规则")]
+
+
+class InvoiceFieldsRule:
+    rule_id = "INVOICE_FIELDS"
+
+    def supports(self, ctx: AuditContext) -> bool:
+        return self.rule_id in ctx.rules_cfg and ctx.rules_cfg[self.rule_id].get("enabled", True)
+
+    def evaluate(self, ctx: AuditContext) -> list[Finding]:
+        rc = ctx.rules_cfg[self.rule_id]
+        ver = str(rc.get("version", "1.0.0"))
+        thr = float(rc.get("low_confidence_threshold", ctx.low_conf))
+        invoice_doc_ids = sorted({f.document_id for f in ctx.fields if f.field_name in {"invoice_total", "invoice_no"}})
+        if not invoice_doc_ids:
+            return [Finding(self.rule_id, ver, "summary", "NOT_APPLICABLE", "INFO", "未识别出发票类文档，跳过发票要素核验")]
+
+        findings: list[Finding] = []
+        ok_docs = []
+        for did in invoice_doc_ids:
+            dfs = ctx.by_doc.get(did, [])
+            problems = []
+            low_fields = []
+            for fname, label in (("invoice_no", "发票号码"), ("invoice_date", "开票日期"), ("buyer_title", "购买方名称")):
+                cand = next((f for f in dfs if f.field_name == fname), None)
+                if cand is None or not cand.normalized_value:
+                    problems.append(f"缺少{label}")
+                elif cand.confidence < thr:
+                    low_fields.append((label, cand.confidence))
+            ev_fields = [f for f in dfs if f.field_name in {"invoice_no", "invoice_date", "buyer_title", "invoice_total"}]
+            n = next((n for n in ctx.nodes if n.id == (dfs[0].file_node_id if dfs else "")), None)
+            label_path = n.relative_path if n else did
+            if problems or low_fields:
+                msg_parts = []
+                if problems:
+                    msg_parts.append("、".join(problems))
+                if low_fields:
+                    msg_parts.append("低置信度字段：" + "、".join(f"{k}({c:.0%})" for k, c in low_fields))
+                findings.append(
+                    Finding(
+                        self.rule_id,
+                        ver,
+                        f"doc:{did}",
+                        "REVIEW",
+                        "MEDIUM",
+                        f"票据要素需人工复核（{label_path}）：{'；'.join(msg_parts)}",
+                        {"problems": problems, "low_confidence": [{"field": k, "confidence": c} for k, c in low_fields]},
+                        ctx.evidence_from_fields(ev_fields),
+                    )
+                )
+            else:
+                ok_docs.append(label_path)
+        if ok_docs and not findings:
+            findings.append(Finding(self.rule_id, ver, "summary", "PASS", "INFO", f"{len(ok_docs)} 份票据的发票号码、开票日期、购买方名称均已提取且置信度达标", {"documents": ok_docs}))
+        elif ok_docs:
+            findings.append(Finding(self.rule_id, ver, "ok_summary", "PASS", "INFO", f"其余 {len(ok_docs)} 份票据要素完整且置信度达标", {"documents": ok_docs}))
+        return findings
+
+
+class DuplicateVoucherRule:
+    rule_id = "DUPLICATE_VOUCHER"
+
+    def supports(self, ctx: AuditContext) -> bool:
+        return self.rule_id in ctx.rules_cfg and ctx.rules_cfg[self.rule_id].get("enabled", True)
+
+    def evaluate(self, ctx: AuditContext) -> list[Finding]:
+        rc = ctx.rules_cfg[self.rule_id]
+        ver = str(rc.get("version", "1.0.0"))
+        findings: list[Finding] = []
+
+        verified_atts = [a for a in ctx.attachments if a.download_status == "VERIFIED" and a.sha256]
+        for att in verified_atts:
+            peers = list(
+                ctx.s.scalars(
+                    select(Attachment).where(Attachment.sha256 == att.sha256, Attachment.id != att.id, Attachment.download_status == "VERIFIED")
+                ).all()
+            )
+            if not peers:
+                continue
+            peer_ids = sorted({p.approval_id for p in peers})
+            peer_labels = []
+            for pid in peer_ids:
+                pa = ctx.s.get(Approval, pid)
+                peer_labels.append(pa.external_approval_id if pa and pid != ctx.approval.id else (f"{pa.external_approval_id}（同一审批内重复附件）" if pa else pid))
+            ev = [
+                {
+                    "document_id": "",
+                    "file_node_id": "",
+                    "source_locator": f"原始归档文件：{att.source_name} (SHA-256: {att.sha256[:16]}…)",
+                    "excerpt": f"文件字节级完全相同，关联记录：{', '.join(peer_labels)}",
+                    "file_path": att.storage_path,
+                    "bbox_json": "[]",
+                }
+            ]
+            findings.append(
+                Finding(
+                    self.rule_id,
+                    ver,
+                    f"sha:{att.sha256[:16]}:{att.id}",
+                    "MISMATCH",
+                    "HIGH",
+                    f"附件「{att.source_name}」与 {', '.join(peer_labels)} 中的文件 SHA-256 完全相同，疑似重复凭证",
+                    {"sha256": att.sha256, "related_approvals": peer_labels},
+                    ev,
+                )
+            )
+
+        inv_fields = ctx.by_name.get("invoice_no", [])
+        cur_nos = sorted({f.normalized_value for f in inv_fields if f.normalized_value})
+        if cur_nos:
+            others = list(
+                ctx.s.scalars(
+                    select(ExtractedField).where(
+                        ExtractedField.field_name == "invoice_no",
+                        ExtractedField.normalized_value.in_(cur_nos),
+                        ExtractedField.approval_id != ctx.approval.id,
+                    )
+                ).all()
+            )
+            by_no: dict[str, list[ExtractedField]] = defaultdict(list)
+            for f in others:
+                by_no[f.normalized_value].append(f)
+            for no, ofields in sorted(by_no.items()):
+                other_app_ids = sorted({f.approval_id for f in ofields})
+                labels = []
+                for oid in other_app_ids:
+                    oa = ctx.s.get(Approval, oid)
+                    labels.append(oa.external_approval_id if oa else oid)
+                cur_f = next(f for f in inv_fields if f.normalized_value == no)
+                ev = ctx.evidence_from_fields([cur_f])
+                for of in ofields[:3]:
+                    ev.extend(ctx.evidence_from_fields([of], limit=1))
+                findings.append(
+                    Finding(
+                        self.rule_id,
+                        ver,
+                        f"inv:{no}",
+                        "MISMATCH",
+                        "HIGH",
+                        f"发票号码 {no} 重复出现在其他审批单（{', '.join(labels)}），疑似一票多报",
+                        {"invoice_no": no, "related_approvals": labels},
+                        ev,
+                    )
+                )
+
+        if not findings:
+            return [Finding(self.rule_id, ver, "summary", "PASS", "INFO", "未发现 SHA-256 重复文件或跨审批重复发票号码")]
+        return findings
+
+
+class CrossFileAmountRule:
+    rule_id = "CROSS_FILE_AMOUNT"
+
+    def supports(self, ctx: AuditContext) -> bool:
+        return self.rule_id in ctx.rules_cfg and ctx.rules_cfg[self.rule_id].get("enabled", True)
+
+    def evaluate(self, ctx: AuditContext) -> list[Finding]:
+        rc = ctx.rules_cfg[self.rule_id]
+        ver = str(rc.get("version", "1.0.0"))
+        tol = Decimal(str(rc.get("tolerance", "0.01")))
+        kind = ctx.approval.approval_type
+
+        if kind == "采购申请":
+            quote_fields = [f for f in ctx.by_name.get("quote_total", []) if (ctx.node_map.get(f.file_node_id) and ctx.node_map[f.file_node_id].format != "xlsx")]
+            xlsx_explicit = [f for f in ctx.by_name.get("quote_total", []) if (ctx.node_map.get(f.file_node_id) and ctx.node_map[f.file_node_id].format == "xlsx")]
+            xlsx_fields = xlsx_explicit or [
+                f for f in ctx.by_name.get("table_sum", []) if (ctx.node_map.get(f.file_node_id) and ctx.node_map[f.file_node_id].format == "xlsx")
+            ]
+            if not quote_fields or not xlsx_fields:
+                return [Finding(self.rule_id, ver, "cross", "NOT_APPLICABLE", "INFO", "未同时识别到报价单总价与 Excel 清单金额，跨文件金额比对不适用")]
+            qf, xf = quote_fields[0], xlsx_fields[0]
+            qv, xv = parse_money(qf.normalized_value), parse_money(xf.normalized_value)
+            diff = abs((qv or Decimal(0)) - (xv or Decimal(0)))
+            comp = {"quote_total": fmt_money(qv), "list_total": fmt_money(xv), "diff": fmt_money(diff), "tolerance": str(tol)}
+            ev = ctx.evidence_from_fields([qf, xf])
+            if diff <= tol:
+                return [Finding(self.rule_id, ver, "cross", "PASS", "INFO", f"报价单金额 ¥{fmt_money(qv)} 与采购清单金额 ¥{fmt_money(xv)} 一致", comp, ev)]
+            return [Finding(self.rule_id, ver, "cross", "MISMATCH", "HIGH", f"报价单金额 ¥{fmt_money(qv)} 与 Excel 采购清单金额 ¥{fmt_money(xv)} 不一致，差额 ¥{fmt_money(diff)}", comp, ev)]
+
+        if kind == "费用报销":
+            refs = ctx.by_name.get("form_amount_ref", [])
+            if not refs:
+                return [Finding(self.rule_id, ver, "cross", "NOT_APPLICABLE", "INFO", "无 Word 报销说明金额可供跨文件比对")]
+            form_amt = ctx.form_amount()
+            rf = refs[0]
+            rv = parse_money(rf.normalized_value)
+            diff = abs((form_amt or Decimal(0)) - (rv or Decimal(0)))
+            comp = {"approval_amount": fmt_money(form_amt), "doc_stated_amount": fmt_money(rv), "diff": fmt_money(diff)}
+            ev = ctx.evidence_from_fields([rf])
+            if diff <= tol:
+                return [Finding(self.rule_id, ver, "cross", "PASS", "INFO", f"报销说明金额 ¥{fmt_money(rv)} 与审批表单金额一致", comp, ev)]
+            return [Finding(self.rule_id, ver, "cross", "MISMATCH", "MEDIUM", f"报销说明中的金额 ¥{fmt_money(rv)} 与审批表单 ¥{fmt_money(form_amt)} 不一致", comp, ev)]
+
+        return [Finding(self.rule_id, ver, "cross", "NOT_APPLICABLE", "INFO", "当前审批类型无跨文件金额比对规则")]
+
+
+class FileSecurityRule:
+    rule_id = "FILE_SECURITY"
+
+    def supports(self, ctx: AuditContext) -> bool:
+        return self.rule_id in ctx.rules_cfg and ctx.rules_cfg[self.rule_id].get("enabled", True)
+
+    def evaluate(self, ctx: AuditContext) -> list[Finding]:
+        rc = ctx.rules_cfg[self.rule_id]
+        ver = str(rc.get("version", "1.0.0"))
+        findings: list[Finding] = []
+        for a in ctx.attachments:
+            if a.download_status != "VERIFIED":
+                findings.append(
+                    Finding(
+                        self.rule_id,
+                        ver,
+                        f"att:{a.id}",
+                        "REVIEW",
+                        "HIGH",
+                        f"附件「{a.source_name}」下载校验未通过（{a.error_code or a.download_status}），未进入自动比对",
+                        {"download_status": a.download_status, "error_code": a.error_code},
+                    )
+                )
+        for n in ctx.nodes:
+            if n.extract_status in {"QUARANTINED", "REJECTED_SECURITY"}:
+                findings.append(
+                    Finding(
+                        self.rule_id,
+                        ver,
+                        f"node:{n.id}",
+                        "REVIEW",
+                        "HIGH",
+                        f"附件安全策略拦截：{n.relative_path} —— {n.message}",
+                        {"error_code": n.error_code, "format": n.format},
+                        [
+                            {
+                                "document_id": "",
+                                "file_node_id": n.id,
+                                "source_locator": n.relative_path,
+                                "excerpt": n.message,
+                                "file_path": "",
+                                "bbox_json": "[]",
+                            }
+                        ],
+                    )
+                )
+            elif n.extract_status == "UNSUPPORTED" or (n.extract_status == "PARTIAL" and n.error_code):
+                findings.append(
+                    Finding(
+                        self.rule_id,
+                        ver,
+                        f"node:{n.id}",
+                        "REVIEW",
+                        "MEDIUM",
+                        f"文件需人工处理：{n.relative_path} —— {n.message}",
+                        {"error_code": n.error_code, "format": n.format},
+                    )
+                )
+        if not findings:
+            return [Finding(self.rule_id, ver, "summary", "PASS", "INFO", "附件签名校验、压缩包安全边界及文件可读性检查均通过")]
+        return findings
+
+
+DEFAULT_RULES = [
+    AttachmentRequiredRule(),
+    AmountMatchRule(),
+    InvoiceFieldsRule(),
+    DuplicateVoucherRule(),
+    CrossFileAmountRule(),
+    FileSecurityRule(),
+]
