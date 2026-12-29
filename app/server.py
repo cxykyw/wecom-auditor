@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 import webbrowser
@@ -17,6 +18,13 @@ from urllib.parse import parse_qs, urlparse
 from sqlalchemy import func, or_, select
 
 from core.config import PROJECT_ROOT, ensure_data_dirs
+from core.platform_tools import (
+    platform_name,
+    resolve_pdftoppm_bin,
+    resolve_tessdata_dir,
+    resolve_tesseract_bin,
+    valid_traineddata,
+)
 from orchestration.runner import BatchRunner, RunnerManager
 from orchestration.state import runner_state
 from persistence.db import (
@@ -46,7 +54,7 @@ _FETCH_CLOSED_JOBS: set[str] = set()
 
 def _close_fetch_terminal_windows(job_id: str):
     """从终端外部关闭本次抓取窗口（已 exit 的 shell 直接关，不会留僵尸窗口或弹确认框）。"""
-    if not job_id or job_id in _FETCH_CLOSED_JOBS:
+    if sys.platform != "darwin" or not job_id or job_id in _FETCH_CLOSED_JOBS:
         return
     _FETCH_CLOSED_JOBS.add(job_id)
     if len(_FETCH_CLOSED_JOBS) > 200:
@@ -69,6 +77,8 @@ def _close_fetch_terminal_windows(job_id: str):
 
 def _close_stale_fetch_windows(exclude: str = ""):
     """清理历史遗留的 fetch_ 终端窗口（排除当前刚启动的任务）。"""
+    if sys.platform != "darwin":
+        return
     script = (
         'tell application "Terminal"\n'
         "repeat with w in (every window)\n"
@@ -105,6 +115,97 @@ CTX: AppContext | None = None
 
 def _row_dict(obj) -> dict:
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
+
+
+def build_excel_preview(target: Path, max_rows: int = 300, max_cols: int = 30) -> dict:
+    """读取 Excel 原表格结构（工作表、行列、合并单元格、日期格式化与公式值），用于网页表格预览。"""
+    import datetime as _dt
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    from openpyxl.utils.datetime import from_excel
+
+    # 先用 data_only=True 取公式计算结果（若 Excel 保存时未缓存公式值则回退公式字符串）
+    wb_val = openpyxl.load_workbook(str(target), data_only=True, read_only=False)
+    wb_f = openpyxl.load_workbook(str(target), data_only=False, read_only=False)
+
+    sheets_out = []
+    for ws_f in wb_f.worksheets:
+        ws_v = wb_val[ws_f.title]
+        mr = min(ws_f.max_row or 0, max_rows)
+        mc = min(ws_f.max_column or 0, max_cols)
+        if mr <= 0 or mc <= 0:
+            continue
+        # 跳过完全为空的尾部行/列
+        merges = []
+        covered = set()
+        for rng in ws_f.merged_cells.ranges:
+            r1, c1, r2, c2 = rng.min_row, rng.min_col, rng.max_row, rng.max_col
+            if r1 > mr or c1 > mc:
+                continue
+            r2 = min(r2, mr)
+            c2 = min(c2, mc)
+            merges.append({"r1": r1, "c1": c1, "r2": r2, "c2": c2})
+            for rr in range(r1, r2 + 1):
+                for cc in range(c1, c2 + 1):
+                    if (rr, cc) != (r1, c1):
+                        covered.add((rr, cc))
+
+        grid: list[list[dict]] = []
+        nonempty_rows: set[int] = set()
+        nonempty_cols: set[int] = set()
+        for r in range(1, mr + 1):
+            row_items = []
+            for c in range(1, mc + 1):
+                val = ws_v.cell(r, c).value
+                fval = ws_f.cell(r, c).value
+                if val is None and isinstance(fval, str) and fval.startswith("="):
+                    val = fval
+                fmt = ws_f.cell(r, c).number_format or ""
+                display = ""
+                if val is not None:
+                    if isinstance(val, (_dt.datetime, _dt.date)):
+                        display = val.strftime("%Y-%m-%d")
+                    elif isinstance(val, (int, float)) and any(k in fmt.lower() for k in ("yy", "mm", "dd")):
+                        try:
+                            display = from_excel(val).strftime("%Y-%m-%d")
+                        except Exception:
+                            display = str(val)
+                    elif isinstance(val, float):
+                        display = str(round(val, 4)).rstrip("0").rstrip(".") if "." in str(round(val, 4)) else str(int(val)) if val.is_integer() else str(val)
+                        if "0.00" in fmt:
+                            display = f"{val:,.2f}"
+                    else:
+                        display = str(val)
+                if display.strip():
+                    nonempty_rows.add(r)
+                    nonempty_cols.add(c)
+                row_items.append({"v": display, "covered": (r, c) in covered})
+
+            # 合并区域的 colspan 写入左上角格
+            for m in merges:
+                if m["r1"] == r and m["c1"] <= mc:
+                    row_items[m["c1"] - 1]["colspan"] = m["c2"] - m["c1"] + 1
+                    row_items[m["c1"] - 1]["rowspan"] = m["r2"] - m["r1"] + 1
+            grid.append(row_items)
+
+        # 裁剪到实际非空的最大行/列（保留中间空行以保证表格对齐）
+        eff_r = max(nonempty_rows) if nonempty_rows else 0
+        eff_c = max(nonempty_cols) if nonempty_cols else 0
+        grid = grid[:eff_r]
+        for row in grid:
+            del row[eff_c:]
+        for m in merges:
+            # 若合并单元格超出有效列数则收缩
+            pass
+        sheets_out.append({
+            "title": ws_f.title,
+            "row_count": eff_r,
+            "col_count": eff_c,
+            "headers": [get_column_letter(i + 1) for i in range(eff_c)],
+            "rows": grid,
+            "truncated": (ws_f.max_row or 0) > max_rows or (ws_f.max_column or 0) > max_cols,
+        })
+    return {"file_name": target.name, "sheets": sheets_out}
 
 
 _IMG_SIZE_CACHE: dict[str, tuple[int, int] | None] = {}
@@ -209,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def _send_file(self, path: Path, download_name: str | None = None, inline: bool = True, web_asset: bool = False):
+    def _send_file(self, path: Path, download_name: str | None = None, inline: bool = True, web_asset: bool = False, force_download: bool = False):
         if not path.exists() or not path.is_file():
             self._send_json({"error": "文件不存在"}, 404)
             return
@@ -232,10 +333,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        if download_name:
+        if download_name or force_download:
             from urllib.parse import quote
 
-            fname = quote(download_name)
+            fname = quote(download_name or path.name)
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{fname}")
         else:
             self.send_header("Content-Disposition", "inline")
@@ -304,19 +405,46 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/sim/download":
                 self._api_sim_download(q.get("att_id", ""))
             elif path == "/api/mac-wecom/status":
-                from adapters.wecom_mac import mac_bridge
+                if sys.platform == "win32":
+                    from adapters.wecom_win import win_bridge
 
-                self._send_json(mac_bridge.get_status())
+                    self._send_json(win_bridge.get_status())
+                else:
+                    from adapters.wecom_mac import mac_bridge
+
+                    self._send_json(mac_bridge.get_status())
             elif path == "/api/mac-wecom/fetch/status":
                 self._api_mac_fetch_status(q.get("job_id", ""))
+            elif path == "/api/cleanup/overview":
+                from app.cleanup import list_cleanup_overview
+
+                self._send_json(list_cleanup_overview(CTX.Session, CTX.dirs["root"]))
             elif path == "/api/report":
                 self._api_report(q.get("run_id", ""), download=True)
             elif path == "/api/file":
                 target = self._allowed_file(q.get("path", ""))
                 if target:
-                    self._send_file(target)
+                    self._send_file(target, force_download=q.get("download") == "1")
                 else:
                     self._send_json({"error": "文件路径不在允许的本地数据目录内"}, 403)
+            elif path == "/api/file/open-local":
+                target = self._allowed_file(q.get("path", ""))
+                if not target:
+                    self._send_json({"error": "文件不存在或不在允许的本地数据目录内"}, 404)
+                    return
+                if sys.platform == "win32":
+                    os.startfile(str(target))  # noqa: S606
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(target)])
+                else:
+                    subprocess.Popen(["xdg-open", str(target)])
+                self._send_json({"ok": True})
+            elif path == "/api/file/excel-html":
+                target = self._allowed_file(q.get("path", ""))
+                if not target:
+                    self._send_json({"error": "文件不存在或不在允许的本地数据目录内"}, 404)
+                    return
+                self._send_json(build_excel_preview(target))
             else:
                 self._send_json({"error": "接口不存在"}, 404)
         except Exception as exc:
@@ -342,6 +470,8 @@ class Handler(BaseHTTPRequestHandler):
                 result_id = path[len("/api/results/") : -len("/review")].strip("/")
                 self._api_review(result_id, body)
             elif path == "/api/mac-wecom/permission":
+                if sys.platform != "darwin":
+                    raise ValueError("系统权限授权仅适用于 macOS；Windows 截图 OCR 无需额外授权。")
                 from adapters.wecom_mac import mac_bridge
 
                 msg = mac_bridge.prompt_or_open_settings(body.get("kind", ""))
@@ -351,12 +481,24 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/mac-wecom/ocr-upload":
                 self._api_upload_form_shot_ocr(body)
             elif path == "/api/mac-wecom/dump-ax":
+                if sys.platform != "darwin":
+                    raise ValueError("控件树导出（AX）为 macOS 专属能力，Windows 暂不支持。")
                 from adapters.wecom_mac import mac_bridge
 
                 info = mac_bridge.dump_ax_tree(CTX.cfg["app"]["data_dir"])
                 self._send_json(info)
             elif path == "/api/mac-wecom/fetch":
                 self._api_mac_fetch_start(body)
+            elif path == "/api/cleanup/preview":
+                from app.cleanup import preview_cleanup
+
+                self._send_json(preview_cleanup(CTX.Session, CTX.dirs["root"], body.get("run_ids") or [], body.get("approval_ids") or []))
+            elif path == "/api/cleanup/execute":
+                if CTX.manager.is_running():
+                    raise RuntimeError("当前有核验批次正在运行，请等待运行结束后再清理")
+                from app.cleanup import execute_cleanup
+
+                self._send_json(execute_cleanup(CTX.Session, CTX.dirs["root"], body.get("run_ids") or [], body.get("approval_ids") or []))
             else:
                 self._send_json({"error": "接口不存在"}, 404)
         except Exception as exc:
@@ -368,9 +510,19 @@ class Handler(BaseHTTPRequestHandler):
         with CTX.Session() as s:
             latest = s.scalar(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(1))
         ocr_cfg = CTX.cfg.get("ocr", {})
-        tesseract_ok = Path(ocr_cfg.get("tesseract_bin", "/opt/homebrew/bin/tesseract")).exists() or shutil.which("tesseract") is not None
-        pdftoppm_ok = Path(ocr_cfg.get("pdftoppm_bin", "/opt/homebrew/bin/pdftoppm")).exists() or shutil.which("pdftoppm") is not None
-        chi_sim_ok = (Path(ocr_cfg.get("tessdata_dir", "")) / "chi_sim.traineddata").exists()
+        tess_bin = resolve_tesseract_bin(CTX.cfg)
+        poppler_bin = resolve_pdftoppm_bin(CTX.cfg)
+        tessdata_dir = Path(resolve_tessdata_dir(ocr_cfg, tess_bin, CTX.cfg["app"]["data_dir"]))
+        tesseract_ok = Path(tess_bin).is_file() or shutil.which("tesseract") is not None
+        pdftoppm_ok = Path(poppler_bin).is_file() or shutil.which("pdftoppm") is not None
+        chi_sim_ok = valid_traineddata(tessdata_dir / "chi_sim.traineddata")
+        plat = platform_name()
+        if plat == "Windows":
+            from adapters.wecom_win.win_bridge import is_wecom_installed
+
+            wecom_installed = is_wecom_installed()
+        else:
+            wecom_installed = Path("/Applications/企业微信.app").exists()
         self._send_json(
             {
                 "runner": runner_state.snapshot(),
@@ -380,10 +532,12 @@ class Handler(BaseHTTPRequestHandler):
                     "tesseract_ok": tesseract_ok,
                     "chi_sim_ok": chi_sim_ok,
                     "pdftoppm_ok": pdftoppm_ok,
+                    "tesseract_bin": tess_bin,
+                    "pdftoppm_bin": poppler_bin,
                     "data_dir": CTX.cfg["app"]["data_dir"],
                     "project_root": str(PROJECT_ROOT),
-                    "platform": "macOS",
-                    "wecom_pc_installed": Path("/Applications/企业微信.app").exists(),
+                    "platform": plat,
+                    "wecom_pc_installed": wecom_installed,
                 },
             }
         )
@@ -662,6 +816,11 @@ class Handler(BaseHTTPRequestHandler):
         return dirs[0]
 
     def _api_mac_fetch_start(self, body: dict):
+        if sys.platform == "win32":
+            self._api_win_fetch_start(body)
+            return
+        if sys.platform != "darwin":
+            raise ValueError("当前系统不支持自动抓取；请使用本地材料导入。")
         import threading
 
         lock = getattr(type(self), "_mac_fetch_lock", None)
@@ -718,6 +877,54 @@ class Handler(BaseHTTPRequestHandler):
             subprocess.Popen(["open", "-g", "-a", "Terminal", str(cmd_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._send_json({"job_id": job_id, "status": "STARTED"})
 
+    def _api_win_fetch_start(self, body: dict):
+        lock = getattr(type(self), "_win_fetch_lock", None)
+        if lock is None:
+            import threading
+
+            lock = threading.Lock()
+            type(self)._win_fetch_lock = lock
+        with lock:
+            if CTX.manager.is_running():
+                raise RuntimeError("已有批次正在处理，请稍后再抓取")
+            latest_dir = self._latest_fetch_job_dir()
+            if latest_dir and (latest_dir / "status.json").exists():
+                try:
+                    st = json.loads((latest_dir / "status.json").read_text(encoding="utf-8"))
+                    if st.get("running") and time.time() - float(st.get("updated_at", 0)) < 360:
+                        self._send_json({"job_id": st.get("job_id") or latest_dir.name, "status": "RUNNING"})
+                        return
+                except Exception:
+                    pass
+
+            max_cards = max(1, min(int(body.get("max_cards", 10) or 10), 20))
+            job_id = "winfetch_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
+            job_dir = self._fetch_jobs_root() / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            (job_dir / "status.json").write_text(json.dumps({
+                "job_id": job_id, "running": True, "done": False, "ok": False,
+                "stage": "LAUNCH", "message": "正在后台启动只读采集（请勿操作企业微信窗口）…",
+                "processed": 0, "total": max_cards, "count": 0, "run_id": "", "updated_at": time.time(),
+            }, ensure_ascii=False), encoding="utf-8")
+
+            env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONPATH=str(PROJECT_ROOT))
+            log_fp = open(job_dir / "run.log", "wb")
+            try:
+                subprocess.Popen(
+                    [
+                        sys.executable, "-X", "utf8", "-m", "adapters.wecom_win.live_collector",
+                        "--job-dir", str(job_dir), "--job-id", job_id, "--max-cards", str(max_cards),
+                    ],
+                    cwd=str(PROJECT_ROOT),
+                    env=env,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            finally:
+                log_fp.close()
+            self._send_json({"job_id": job_id, "status": "STARTED"})
+
     def _api_mac_fetch_status(self, job_id: str):
         job_dir = None
         if job_id:
@@ -745,7 +952,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"job_id": job_dir.name, "running": True, "done": False, "ok": False, "message": "正在读取进度…"})
             return
 
-        if st.get("running") and time.time() - float(st.get("updated_at", 0)) > 360:
+        stale_limit = 900 if sys.platform == "win32" else 360
+        if st.get("running") and time.time() - float(st.get("updated_at", 0)) > stale_limit:
             st.update({"running": False, "done": True, "ok": False, "message": "抓取超时未完成，请确认企业微信窗口未被卡住的弹窗挡住后重试"})
         if st.get("done") or not st.get("running"):
             _close_fetch_terminal_windows(st.get("job_id") or job_dir.name)
@@ -848,9 +1056,14 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _api_capture_wecom_ocr(self):
-        from adapters.wecom_mac import mac_bridge
+        if sys.platform == "win32":
+            from adapters.wecom_win import win_bridge
 
-        image_path = mac_bridge.capture_wecom_window(CTX.cfg["app"]["data_dir"])
+            image_path = win_bridge.capture_wecom_window(CTX.cfg["app"]["data_dir"])
+        else:
+            from adapters.wecom_mac import mac_bridge
+
+            image_path = mac_bridge.capture_wecom_window(CTX.cfg["app"]["data_dir"])
         self._send_json(self._run_form_ocr(image_path))
 
     def _api_upload_form_shot_ocr(self, body: dict):
@@ -916,7 +1129,7 @@ def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8765, open_browser: bo
     threading.Timer(1.5, _warmup_ai).start()
     httpd = ThreadingHTTPServer((host, port), Handler)
     url = f"http://{host}:{port}/"
-    print(f"\n企业微信审批核验平台 · Mac MVP 已启动：{url}")
+    print(f"\n企业微信审批核验平台 · {platform_name()} MVP 已启动：{url}")
     print(f"本地数据目录：{cfg['app']['data_dir']}")
     print("规则核验与 OCR 本地运行；AI 辅助意见按 config/app.yaml 的 ai_assist 配置自动生成。\n")
     if open_browser:

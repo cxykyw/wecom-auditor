@@ -2,7 +2,46 @@
 
 依据《企业微信审批自动化采集与核验平台_总体架构设计说明书_V2.0.docx》实现的 Mac 最小可用版本（MVP）。全部数据、OCR、规则、复核记录与报告均保存在本机，**只读采集、不审批、不改单；默认纯本地离线运行**（可选 AI 辅助复核默认关闭，开启后按你配置的模型接口地址运行）。
 
-## 一、最快启动方式（双击）
+## Windows 快速开始（本 `windows` 分支新增）
+
+1. **双击桌面快捷方式 `审批核验平台`，或项目根目录的 `启动项目.bat`（推荐，傻瓜式）**：
+   - 若 `.venv` 不存在会自动创建，并自动安装/补齐全部依赖（含 Windows 只读采集依赖）。
+   - 若服务已经在运行：直接按回车打开网页；输入 `R` 再回车可重启服务并加载最新代码。
+   - 自动启动本地服务并打开浏览器：`http://127.0.0.1:8765/`。
+   - 关闭弹出的命令行窗口，或双击项目根目录的 **`停止服务.bat`** 即可停止服务。
+   - 也可继续使用旧脚本 `启动MVP.bat`（也可命令行运行 `启动项目.bat 8765` 指定端口）。
+2. **OCR / 扫描 PDF 依赖（Tesseract + Poppler）**：
+   - 程序会自动查找 PATH 与常见安装目录（如 `C:\Program Files\Tesseract-OCR\tesseract.exe`），以及项目内 `vendor/poppler/` 下的 `pdftoppm.exe`。
+   - 中文模型 `chi_sim` 使用 `vendor/tessdata/chi_sim.traineddata`；英文模型自动从 Tesseract 安装目录合并到 `data/tessdata/`（自动忽略 `vendor/` 下的占位小文件）。
+   - 若安装在非标准目录，可在不入库的 `config/local.yaml` 中覆盖：
+     ```yaml
+     ocr:
+       tesseract_bin: C:\Program Files\Tesseract-OCR\tesseract.exe
+       pdftoppm_bin: D:\tools\poppler\Library\bin\pdftoppm.exe
+     ```
+3. **命令行操作（PowerShell）**：
+   ```powershell
+   # 环境自检（输出所有依赖的实际解析路径）
+   .\.venv\Scripts\python.exe -m app.cli doctor
+
+   # 启动服务并打开浏览器
+   .\.venv\Scripts\python.exe -m app.cli serve --port 8765 --open
+
+   # 跑一批模拟企业微信数据（输出到 data/runs 与 Excel 报告）
+   .\.venv\Scripts\python.exe -m app.cli run
+
+   # 运行测试
+   .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+   ```
+4. **Windows 下支持范围**：
+   - **真实企业微信只读抓取（已实机验证）**：点击工作台顶栏「开始抓取」（或「导入材料」页「后台抓取真实审批单」，默认最多 10 张、上限 20 张）。
+     - 技术原理：用 `PostMessage` 后台窗口消息打开卡片与点击详情页下一页（不注入全局键鼠钩子、不移动光标、不抢前台焦点），用 CEF 渲染窗口的 UIA `ITextPattern` 只读接口直接读取页面原文（不做 `Ctrl+A/Ctrl+C`、不碰剪贴板），用 `PrintWindow` 截图留档。避免使用会触发客户端安全验证的模拟键鼠与全选复制行为。
+     - 分段完整留档：从详情顶部开始每次小步滚动约半屏（相邻屏重叠），逐屏用原生清晰截图保存，直到滚不动才判定到底，绝不一次跳到底漏掉中间内容；未缓存或滚出屏幕的附件通过 UIA DOM 顺序合并去重。
+     - 附件原件下载：先将附件行小步滚入不被底部「审批意见」输入框遮挡的安全可视区，再移动光标到附件行悬停显示操作图标，按像素模板匹配「下载」箭头后点击下载，并用系统「另存为」窗口消息直接保存到项目目录（不打开外部应用、不占用户 Downloads）。若个别附件下载失败再用本地已缓存同名原件兜底。
+     - 安全红线：绝不点击「同意/驳回/全部同意/催办」；默认限速约 4~5.5 秒/单；一旦出现登录或安全验证窗口（`WeChatLogin`）立即熔断停止。抓取期间请勿手动操作企业微信窗口。
+   - 其他支持：本地材料导入（PDF/图片/Office/ZIP 等）、企业微信窗口截图 OCR、6 类规则核验、AI 复核与 Excel 报告导出。
+
+## 一、最快启动方式（双击，macOS）
 
 在 Finder 中双击项目根目录的 **`启动MVP.command`**：
 

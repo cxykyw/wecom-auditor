@@ -1,0 +1,1531 @@
+"""Windows 企业微信真实只读采集（后台消息 + CEF UIA 文本接口 + 分段滚屏留档 + 悬停下载原件）。
+
+防风控与只读红线：
+1. 绝不使用 keybd_event 或 Ctrl+A/Ctrl+C 全选复制键盘输入，绝不触碰剪贴板。
+2. 打开卡片、点击下载图标、翻下一页均用 PostMessage 窗口消息；
+   光标移动用 SetCursorPos（悬停附件行以显示下载图标），滚轮用标准系统滚轮 MOUSEEVENTF_WHEEL。
+   （Chromium CEF 忽略 PostMessage 的滚轮消息，只认系统滚轮；滚轮实测不触发客户端风控。）
+3. 详情读取通过 CEF 渲染子句柄 UIA ITextPattern / DOM 节点只读获取；
+   详情在前台无遮挡时用 ImageGrab 清晰截图，按小步分段滚动（每步约 250px，相邻屏重叠），绝不一次跳到底。
+4. 附件按用户指导交互下载：滚进安全可视区（避开底部意见输入框）→ 光标移到附件行悬停 → 像素模板匹配「下载」箭头 →
+   点下载图标 → 系统「另存为」窗口用 WM_SETTEXT / BM_CLICK 直存项目目录（不打开任何外部应用，不占用户 Downloads）。
+5. 绝不点击「同意 / 驳回 / 提交 / 催办 / 全部同意」等业务审批按钮；分页只用详情底部的下一页「>」。
+6. 安全熔断：每次关键动作前检测 WeChatLogin 登录/安全验证窗口，一旦出现立即停止，不做任何确认点击。
+7. 增量抓取规则：从「审批」会话最底部（最新）点开单据，先读审批编号并查库——
+   已存在则直接结束；不存在才解析详情并下载附件，再按时间倒序（详情「>」）逐单向更早的单据查找，
+   一旦遇到已存在的审批编号立即停止（本次已抓的新单仍正常入库核验）。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import shutil
+import sys
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+if sys.platform == "win32":
+    import win32gui
+else:
+    win32gui = None
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+LABELS = {
+    "审批编号", "审批单号", "单据编号", "提交时间", "申请时间", "创建时间",
+    "所在部门", "所属部门", "部门", "报销类型", "报销事由", "费用类型",
+    "申请类型", "申请事由", "事由说明", "申请金额", "报销金额", "费用金额",
+    "总费用金额", "发生时间", "发生日期", "费用说明", "备注", "备注说明",
+    "附件", "费用凭证", "付款方式", "收款方式", "收款账户", "收款人", "申请人",
+}
+
+STATUS_WORDS = ("审批中", "已通过", "已同意", "已驳回", "已撤回", "已完成", "已撤销")
+FLOW_ROLES = ("审批人", "办理人", "抄送人", "发起人", "申请人", "提交人", "审批节点")
+FLOW_STATUS = {
+    "审批中", "已同意", "已通过", "已驳回", "已撤回", "已办理",
+    "待办理", "未开始", "已抄送", "同意", "驳回", "已完成",
+}
+FLOW_END_MARKERS = ("添加备注", "请填写审批意见", "请填写备注")
+ATT_EXT_RE = re.compile(r"\.(pdf|xlsx?|docx?|csv|txt|zip|rar|7z|png|jpe?g|pptx?)$", re.IGNORECASE)
+SIZE_TOKEN_RE = re.compile(r"^[0-9.]+\s*(?:B|KB|MB|GB)$", re.IGNORECASE)
+SAFE_CACHE_EXTS = {".pdf", ".xlsx", ".xls", ".docx", ".csv", ".txt", ".zip", ".png", ".jpg", ".jpeg", ".pptx"}
+
+# 从企业微信 5.0.13 96DPI 真实附件行截取的「下载」箭头图标模板（16x16 PNG）
+_DOWNLOAD_ICON_TEMPLATE_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAc0lEQVR4nGN89vwFAymACZdEVm4BaRpev3pNmgZcgImBRMDy//9/XHJYpVj+"
+    "/v2LSzVWKZbfv39DWG9ev2FgYBARFYFp+IdViun3718w9Luprf3S5SsQ7r9//yGMS5ev5BWWPHvxAsJlxOOHAQpWpmGgAQDHCFKHIBOxhg"
+    "AAAABJRU5ErkJggg=="
+)
+_TEMPLATE_CACHE = None
+
+
+def _template_image():
+    global _TEMPLATE_CACHE
+    if _TEMPLATE_CACHE is None:
+        from PIL import Image
+
+        _TEMPLATE_CACHE = Image.open(io.BytesIO(base64.b64decode(_DOWNLOAD_ICON_TEMPLATE_B64))).convert("RGB")
+    return _TEMPLATE_CACHE
+
+
+def _size_to_bytes(size_text: str) -> float | None:
+    m = re.match(r"^([0-9.]+)\s*(B|KB|MB|GB)?$", (size_text or "").strip(), re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "B").upper()
+    mult = {"B": 1, "KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}[unit]
+    return val * mult
+
+
+def _size_byte_range(size_text: str) -> tuple[int, int] | None:
+    """按页面显示精度反推真实字节数范围。
+    例如 11.02KB：显示四舍五入到 0.01KB（约 10.24B），真实字节只可能落在约 ±7B 的窄区间内。
+    """
+    s = (size_text or "").strip()
+    m = re.match(r"^([0-9]+(?:\.([0-9]+))?)\s*(B|KB|MB|GB)?$", s, re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    decimals = len(m.group(2) or "")
+    unit = (m.group(3) or "B").upper()
+    mult = {"B": 1, "KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}[unit]
+    tol = 0.5 * (10 ** (-decimals)) * mult + 2.0
+    center = val * mult
+    lo = max(1, int(center - tol) - 1)
+    hi = int(center + tol) + 1
+    return lo, hi
+
+
+def _norm_attachment_stem(filename: str) -> str:
+    """规范化附件主名：剥离企业微信重复下载产生的末尾 (1)/(2) 序号，并转小写。
+    对声明名与缓存文件名两侧同时规范化，保证口径一致。
+    """
+    stem = os.path.splitext(Path(filename or "").name)[0].strip()
+    while True:
+        m = re.match(r"^(.*?)\(\d+\)$", stem)
+        if not m or not m.group(1).strip():
+            break
+        stem = m.group(1).strip()
+    return stem.lower()
+
+
+def _parse_ts(submit_time: str) -> float | None:
+    s = (submit_time or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            import datetime as _dt
+
+            dt = _dt.datetime.strptime(s[:19] if "%S" in fmt else s[:16], fmt)
+            return dt.astimezone().timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def match_cached_attachment_strict(
+    decl: dict,
+    cache_files: list[tuple[Path, int, float]] | list[tuple[Path, int]] | list[Path],
+    submit_time: str = "",
+    exclude_paths: set[str] | None = None,
+    now_ts: float | None = None,
+) -> tuple[Path | None, str]:
+    """严格缓存匹配：只有能唯一确认是同一个文件时才返回路径，否则绝不猜测。
+
+    过滤条件：
+    1. 规范化后的文件名一致（兼容重复下载的 xxx(1) 后缀）；
+    2. 文件字节数落在页面显示大小反推出的精确区间内；
+    3. 文件落盘时间在单据提交前 30 分钟 ~ 当前时间（允许 5 分钟时钟误差）之间；
+    4. 若剩多个候选：只有它们真实字节 MD5 完全一致（同一份文件下了多次）才采用，否则判为歧义。
+
+    返回 (文件路径 或 None, 原因说明)。
+    """
+    exclude_paths = exclude_paths or set()
+    now_ts = now_ts if now_ts is not None else time.time()
+    fname = Path(decl.get("name") or "").name
+    if not fname:
+        return None, "附件名为空"
+    want_stem = _norm_attachment_stem(fname)
+    ext = Path(fname).suffix.lower()
+    is_trunc = ("…" in fname or "..." in fname)
+    # 若名称被省略号截断（形如 前缀…后缀 或 前缀… 或 …后缀），拆出前后缀用于包含匹配
+    trunc_prefix, trunc_suffix = "", ""
+    if is_trunc:
+        parts = re.split(r"…|\.\.\.", fname)
+        trunc_prefix = parts[0].strip().lower()
+        trunc_suffix = (parts[-1].strip().lower() if len(parts) > 1 and parts[-1].strip() else "")
+        # 若后缀部分恰好是扩展名（如 pdf/xlsx），则截断发生前扩展名也可能完整保留
+        known_exts = {"pdf", "xls", "xlsx", "doc", "docx", "csv", "txt", "zip", "rar", "7z", "png", "jpg", "jpeg", "ppt", "pptx"}
+        if trunc_suffix.lstrip(".") in known_exts:
+            trunc_suffix = "." + trunc_suffix.lstrip(".")
+        ext = ""  # 截断名不强制要求扩展名严格一致（扩展名可能在省略号后或被截掉）
+    size_range = _size_byte_range(decl.get("size_text") or "")
+    sub_ts = _parse_ts(submit_time)
+
+    # 统一把缓存条目整理成 (path, size, mtime)
+    entries: list[tuple[Path, int, float]] = []
+    for item in cache_files:
+        if isinstance(item, Path):
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            entries.append((item, st.st_size, st.st_mtime))
+        elif len(item) >= 3:
+            p, sz, mt = item[0], item[1], item[2]
+            entries.append((Path(p), int(sz), float(mt)))
+        else:
+            p, sz = item
+            try:
+                mt = Path(p).stat().st_mtime
+            except OSError:
+                continue
+            entries.append((Path(p), int(sz), float(mt)))
+
+    cands: list[tuple[Path, int]] = []
+    for p, sz, mt in entries:
+        key = str(p).lower()
+        if key in exclude_paths or p.parent.name == "Temp":
+            continue
+        if is_trunc:
+            cand_full = p.name.lower()
+            if trunc_prefix and not cand_full.startswith(trunc_prefix):
+                continue
+            if trunc_suffix and not cand_full.endswith(trunc_suffix):
+                continue
+        else:
+            if (ext and p.suffix.lower() != ext) or _norm_attachment_stem(p.name) != want_stem:
+                continue
+        if size_range and not (size_range[0] <= sz <= size_range[1]):
+            continue
+        if not size_range and sz <= 0:
+            continue
+        if sub_ts is not None and not (sub_ts - 1800 <= mt <= now_ts + 300):
+            continue
+        if mt > now_ts + 300:
+            continue
+        cands.append((p, sz))
+
+    if not cands:
+        return None, "本地缓存无严格匹配的原件"
+    note_prefix = "截断名前后缀匹配+精确大小+时间窗口：" if is_trunc else ""
+    # 去重（同一物理路径可能在扫描中出现多次）
+    uniq = {str(p).lower(): p for p, _ in cands}
+    if len(uniq) == 1:
+        return next(iter(uniq.values())), note_prefix + "缓存唯一匹配（同名+精确大小+时间窗口）"
+
+    # 多个候选：只有字节内容完全一致（MD5 相同）才视为同一个文件
+    hashes = set()
+    for p in list(uniq.values())[:10]:
+        try:
+            hashes.add(_file_md5(p))
+        except OSError:
+            pass
+    if len(hashes) == 1 and len(hashes) > 0:
+        newest = max(uniq.values(), key=lambda p: p.stat().st_mtime)
+        return newest, "缓存多份副本字节完全一致（MD5 相同）"
+    return None, f"本地缓存存在 {len(uniq)} 个同名大小相近但内容不同的候选，无法确认归属"
+
+
+def _has_rect(r: list[int] | tuple[int, ...]) -> bool:
+    return len(r) == 4 and (r[2] - r[0]) > 3 and (r[3] - r[1]) > 3
+
+
+def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
+    """解析 CEF 渲染句柄的 UIA 文本节点列表（nodes 为 DOM 顺序，含 name/rect/ct）。"""
+    texts: list[tuple[int, str, list[int]]] = []
+    for idx, n in enumerate(nodes):
+        nm = str(n.get("name") or "").strip()
+        if nm and int(n.get("ct", 50020)) != 50006:
+            texts.append((idx, nm, list(n.get("rect") or [])))
+
+    header_row_nodes = [
+        (nm, r) for _, nm, r in texts
+        if _has_rect(r) and 34 <= r[1] <= 76 and 60 <= r[0] <= 340
+        and not nm.startswith("大写") and not ATT_EXT_RE.search(nm) and len(nm) <= 24
+    ]
+    header_row_nodes.sort(key=lambda x: x[0])
+    applicant = ""
+    title = ""
+    status = ""
+    title_part_re = re.compile(r"^的(?:报销|费用|采购|付款|出差|申请)")
+    best_pair = None
+    for nm, r in header_row_nodes:
+        if not re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fa5·]{1,12}", nm):
+            continue
+        for sn, sr in header_row_nodes:
+            if not title_part_re.match(sn) or len(sn) > 6:
+                continue
+            gap = sr[0] - r[2]
+            if abs(sr[1] - r[1]) <= 6 and -6 <= gap <= 28:
+                if best_pair is None or abs(gap) < abs(best_pair[0]):
+                    best_pair = (gap, nm, sn, sr, r)
+    if best_pair:
+        _, nm, sn, sr, r = best_pair
+        applicant = nm
+        title = nm + sn
+        for st_nm, st_r in header_row_nodes:
+            if st_nm in STATUS_WORDS and abs(st_r[1] - r[1]) <= 6 and 0 <= st_r[0] - sr[2] <= 40:
+                status = st_nm
+                break
+    if not title:
+        title = "审批单"
+    if not status:
+        status = next((s for s in STATUS_WORDS if s in title), "") or "审批中"
+
+    def value_for_label(label: str) -> str:
+        lbls = [(nm, r) for _, nm, r in texts if nm == label and _has_rect(r)]
+        for _, lr in lbls:
+            cands = []
+            for _, nm, r in texts:
+                if not _has_rect(r) or nm in LABELS or nm.startswith("大写"):
+                    continue
+                cy = (r[1] + r[3]) / 2
+                ly = (lr[1] + lr[3]) / 2
+                if abs(cy - ly) <= 9 and r[0] >= lr[0] + 40 and r[0] <= lr[0] + 500:
+                    cands.append((r[0], nm))
+            if cands:
+                cands.sort(key=lambda x: x[0])
+                return cands[0][1].strip()
+        for pos, (_, nm, _) in enumerate(texts):
+            if nm == label:
+                for _, nn, _ in texts[pos + 1 : pos + 8]:
+                    if nn not in LABELS and nn not in STATUS_WORDS and nn not in FLOW_ROLES and nn != "·":
+                        return nn
+        return ""
+
+    ext_id = value_for_label("审批编号") or value_for_label("审批单号") or value_for_label("单据编号")
+    if not re.fullmatch(r"[A-Za-z0-9-]{4,40}", ext_id or ""):
+        ext_id = ""
+        for pos, (_, nm, _) in enumerate(texts):
+            if nm in ("审批编号", "审批单号", "单据编号"):
+                for _, nn, _ in texts[pos + 1 : pos + 6]:
+                    if re.fullmatch(r"[0-9A-Za-z-]{6,40}", nn) and any(ch.isdigit() for ch in nn):
+                        ext_id = nn
+                        break
+            if ext_id:
+                break
+
+    kv: dict[str, str] = {}
+    for lbl in sorted(LABELS):
+        v = ext_id if lbl == "审批编号" else value_for_label(lbl)
+        if v and lbl not in kv:
+            kv[lbl] = v
+    if ext_id:
+        kv["审批编号"] = ext_id
+
+    amount = ""
+    amount_from_summary = False
+    for pos, (_, nm, _) in enumerate(texts):
+        if nm == "总费用金额":
+            for _, nn, _ in texts[pos + 1 : pos + 6]:
+                m = re.search(r"([0-9][0-9,]*(?:\.\d+)?)", nn.replace("，", ","))
+                if m and ("元" in nn or re.match(r"^[0-9,.]+$", nn)):
+                    amount = m.group(1).replace(",", "")
+                    amount_from_summary = True
+                    break
+            if amount:
+                break
+    if not amount:
+        for key in ("总费用金额", "费用金额", "申请金额", "报销金额"):
+            m = re.search(r"([0-9][0-9,]*(?:\.\d+)?)", kv.get(key, ""))
+            if m:
+                amount = m.group(1).replace(",", "")
+                amount_from_summary = key == "总费用金额"
+                break
+
+    declared: list[dict] = []
+    seen_names: set[str] = set()
+    for i, (_, nm, _) in enumerate(texts):
+        clean_nm = nm.strip()
+        # 常规情况带扩展名；若出现省略号截断文本（… 或 ...），仅当紧跟大小标签（如 99.14KB）时才认定为附件名
+        has_ellipsis = ("…" in clean_nm or "..." in clean_nm) and len(clean_nm) >= 6 and not clean_nm.startswith("添加备注")
+        if (ATT_EXT_RE.search(clean_nm) or has_ellipsis) and clean_nm not in seen_names and not clean_nm.startswith("审批单详情截图"):
+            size_text = ""
+            for _, nn, _ in texts[i + 1 : i + 4]:
+                if SIZE_TOKEN_RE.match(nn.replace(" ", "")) or SIZE_TOKEN_RE.match(nn):
+                    size_text = nn.strip()
+                    break
+            if has_ellipsis and not ATT_EXT_RE.search(clean_nm) and not size_text:
+                continue
+            seen_names.add(clean_nm)
+            declared.append({"name": clean_nm, "size_text": size_text})
+
+    flow: list[dict] = []
+    cur: dict | None = None
+    in_flow = False
+    for _, nm, _ in texts:
+        if nm == "审批流程":
+            in_flow = True
+            continue
+        if not in_flow:
+            continue
+        if any(mark in nm for mark in FLOW_END_MARKERS) or nm in ("更多", "驳回", "同意"):
+            break
+        if nm == "·":
+            continue
+        if nm in FLOW_ROLES:
+            if cur and (cur["approver"] or cur["action"]):
+                flow.append(cur)
+            cur = {"node_name": nm, "approver": "", "action": "", "comment": "", "acted_at": "", "status": ""}
+            continue
+        if cur is None:
+            cur = {"node_name": "审批节点", "approver": "", "action": "", "comment": "", "acted_at": "", "status": ""}
+        if nm in FLOW_STATUS:
+            cur["status"] = nm
+            cur["action"] = nm
+        elif not re.match(r"^\d{4}[-/年]", nm):
+            cur["approver"] = f"{cur['approver']}、{nm}" if cur["approver"] else nm
+    if cur and (cur["approver"] or cur["action"]):
+        flow.append(cur)
+
+    department = kv.get("所在部门") or kv.get("所属部门") or kv.get("部门", "")
+    if not applicant:
+        applicant = kv.get("申请人", "")
+    if not applicant and title:
+        m = re.match(r"^(.*?)(?:的报销|的费用|的采购|的付款|的出差|的申请)", title)
+        if m and m.group(1).strip():
+            applicant = m.group(1).strip()
+    applicant = applicant or "未知申请人"
+
+    combined_text = " ".join([title] + [f"{k} {v}" for k, v in kv.items()])
+    compact = re.sub(r"\s+", "", combined_text)
+    if "采购" in compact:
+        approval_type = "采购申请"
+    elif "出差申请" in compact or "差旅申请" in compact:
+        approval_type = "出差申请"
+    else:
+        approval_type = "费用报销"
+
+    submit_time = kv.get("提交时间") or kv.get("申请时间") or ""
+    reason = next(
+        (str(kv.get(k)).strip() for k in ("申请事由", "报销事由", "费用说明") if kv.get(k) and str(kv.get(k)).strip() not in ("无", "-")),
+        kv.get("费用类型") or approval_type,
+    )
+
+    return {
+        "external_approval_id": ext_id,
+        "card_title": title,
+        "applicant": applicant,
+        "department": department,
+        "amount": amount,
+        "amount_from_summary": amount_from_summary,
+        "approval_type": approval_type,
+        "status": status,
+        "submit_time": submit_time,
+        "reason": reason,
+        "kv": kv,
+        "declared_attachments": declared,
+        "flow": flow,
+        "full_text": full_text,
+    }
+
+
+def merge_parsed_snapshots(snaps: list[dict]) -> dict:
+    """合并分段滚动各屏解析结果：顶部标题优先、汇总金额优先、附件并集、最长流程。"""
+    if not snaps:
+        return {}
+    merged = dict(snaps[0])
+    kv: dict[str, str] = {}
+    declared: list[dict] = []
+    seen_decl: set[str] = set()
+    best_flow: list[dict] = []
+    for p in snaps:
+        for k, v in (p.get("kv") or {}).items():
+            if v and (not kv.get(k) or k == "总费用金额"):
+                kv[k] = v
+        for d in p.get("declared_attachments", []):
+            if d["name"] not in seen_decl:
+                seen_decl.add(d["name"])
+                declared.append(d)
+        if len(p.get("flow") or []) > len(best_flow):
+            best_flow = p["flow"]
+    # 申请人/标题若顶部未抓到，用后续有效值补
+    for p in snaps:
+        if merged.get("applicant") in ("", "未知申请人") and p.get("applicant") not in ("", "未知申请人"):
+            merged["applicant"] = p["applicant"]
+        if merged.get("card_title") in ("", "审批单") and p.get("card_title") not in ("", "审批单"):
+            merged["card_title"] = p["card_title"]
+    merged["kv"] = kv
+    merged["declared_attachments"] = declared
+    merged["flow"] = best_flow
+    # 汇总金额优先
+    for p in snaps:
+        if p.get("amount") and p.get("amount_from_summary"):
+            merged["amount"] = p["amount"]
+            merged["amount_from_summary"] = True
+            break
+    return merged
+
+
+EXT_ID_LABELS = ("审批编号", "审批单号", "单据编号")
+
+
+def extract_approval_no(nodes: list[dict], full_text: str = "") -> str:
+    """轻量读取详情页顶部审批编号（用于点开详情后先查重，不做分段滚屏解析）。"""
+    parsed_id = parse_windows_detail(nodes, full_text)["external_approval_id"]
+    if parsed_id:
+        return parsed_id
+    texts = [str(n.get("name") or "").strip() for n in nodes if str(n.get("name") or "").strip()]
+    for i, t in enumerate(texts):
+        if t.rstrip(":：") in EXT_ID_LABELS:
+            for nxt in texts[i + 1 : i + 6]:
+                m = re.fullmatch(r"([0-9A-Za-z-]{6,40})", nxt)
+                if m and any(ch.isdigit() for ch in nxt):
+                    return m.group(1)
+    m = re.search(r"(?:审批编号|审批单号|单据编号)\s*[:：]?\s*([0-9A-Za-z-]{6,40})", full_text or "")
+    return m.group(1) if m else ""
+
+
+def load_existing_approval_ids(db_path: Path) -> set[str]:
+    """查询本地库中已抓取入库的 Windows 审批编号（不区分核验结果状态，存在即视为已抓取）。"""
+    from sqlalchemy import select
+    from persistence.db import Approval, get_session_factory
+
+    Session = get_session_factory(db_path)
+    with Session() as s:
+        rows = s.scalars(
+            select(Approval.external_approval_id).where(Approval.source_app == "wecom_win_live")
+        ).all()
+        return {str(r).strip() for r in rows if r}
+
+
+def build_catalog_entry(parsed: dict, biz_files: list[dict], screenshot_paths: list[str] | str, transcript_text: str) -> dict:
+    ext_id = parsed["external_approval_id"]
+    if isinstance(screenshot_paths, str):
+        screenshot_paths = [screenshot_paths] if screenshot_paths else []
+    kv = dict(parsed.get("kv") or {})
+    declared_names = [d["name"] for d in parsed.get("declared_attachments", [])]
+    cached_names = [b["name"] for b in biz_files]
+    missing_names = [n for n in declared_names if n not in cached_names]
+
+    fields = dict(kv)
+    fields.update({
+        "事由说明": parsed.get("reason") or parsed["approval_type"],
+        "附件栏原始值": "、".join(declared_names) if declared_names else "无",
+        "导入来源": "Windows 企业微信真实只读采集（悬停下载原件 + UIA 全文）",
+    })
+    if parsed.get("submit_time"):
+        fields["提交时间"] = parsed["submit_time"]
+    if missing_names:
+        fields["未下载到原件的附件名"] = "、".join(missing_names)
+    else:
+        fields.pop("未下载到原件的附件名", None)
+    if declared_names:
+        fields["已下载原件数"] = f"{len(cached_names)}/{len(declared_names)}"
+
+    raw_lines = [
+        "来源：Windows 企业微信真实详情（只读采集）",
+        f"单据标题：{parsed.get('card_title') or parsed['approval_type']}",
+        f"单据类型：{parsed['approval_type']}｜审批状态：{parsed['status']}",
+    ]
+    for k, v in fields.items():
+        raw_lines.append(f"{k}：{v}")
+    if parsed.get("flow"):
+        raw_lines.append("审批流程：" + "；".join(f"{f['node_name']} {f['approver']} {f['status']}" for f in parsed["flow"]))
+    if parsed.get("full_text"):
+        raw_lines.append("详情页原始文本：" + parsed["full_text"].strip())
+
+    attachments = []
+    for idx, bf in enumerate(biz_files):
+        p = Path(bf["path"])
+        attachments.append({
+            "attachment_id": "winbiz_" + hashlib.md5(f"{ext_id}:{bf['name']}:{idx}".encode()).hexdigest()[:8],
+            "name": bf["name"],
+            "source_path": str(p),
+            "size": p.stat().st_size,
+        })
+    for sidx, sp_str in enumerate(screenshot_paths):
+        if sp_str and Path(sp_str).exists():
+            sp = Path(sp_str)
+            label = f"审批单详情截图{'' if len(screenshot_paths) == 1 else f'({sidx + 1})'}_{ext_id}.png"
+            attachments.append({
+                "attachment_id": "winshot_" + hashlib.md5(f"{ext_id}:{sidx}".encode()).hexdigest()[:8],
+                "name": label,
+                "source_path": str(sp),
+                "size": sp.stat().st_size,
+            })
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%S+08:00")
+    return {
+        "approval_id": ext_id,
+        "approval_type": parsed["approval_type"],
+        "applicant": parsed["applicant"],
+        "department": parsed["department"],
+        "amount": parsed["amount"] or "",
+        "currency": "CNY",
+        "status": parsed["status"],
+        "created_at": parsed.get("submit_time") or now,
+        "updated_at": now,
+        "fields": fields,
+        "flow": parsed["flow"],
+        "raw_form_text": transcript_text or "\n".join(raw_lines),
+        "attachments": attachments,
+    }
+
+
+# ---------------- 以下仅 Windows 运行时调用 ----------------
+
+
+def _require_windows():
+    if sys.platform != "win32":
+        raise RuntimeError("Windows 实时采集仅支持在 Windows 系统运行")
+
+
+def _user32():
+    _require_windows()
+    return ctypes.windll.user32
+
+
+def has_login_window() -> bool:
+    _require_windows()
+    import win32gui
+
+    found = []
+    win32gui.EnumWindows(
+        lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "WeChatLogin" else None) or True,
+        found,
+    )
+    return bool(found)
+
+
+def _post_click(hwnd: int, cx: int, cy: int):
+    user32 = _user32()
+    lp = ((int(cy) & 0xFFFF) << 16) | (int(cx) & 0xFFFF)
+    user32.PostMessageW(hwnd, 0x0200, 0, lp)
+    time.sleep(0.08)
+    user32.PostMessageW(hwnd, 0x0201, 1, lp)
+    time.sleep(0.07)
+    user32.PostMessageW(hwnd, 0x0202, 0, lp)
+
+
+def _post_click_screen_on_render(render_hwnd: int, screen_x: int, screen_y: int):
+    pt = wintypes.POINT(int(screen_x), int(screen_y))
+    _user32().ScreenToClient(render_hwnd, ctypes.byref(pt))
+    _post_click(render_hwnd, pt.x, pt.y)
+
+
+def _print_window(hwnd: int):
+    import win32gui
+    import win32ui
+    from PIL import Image
+
+    l, t, r, b = win32gui.GetWindowRect(hwnd)
+    w, h = r - l, b - t
+    hwnd_dc = win32gui.GetWindowDC(hwnd)
+    mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+    save_dc = mfc_dc.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    try:
+        bmp.CreateCompatibleBitmap(mfc_dc, w, h)
+        save_dc.SelectObject(bmp)
+        ok = _user32().PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+        if not ok:
+            raise RuntimeError("PrintWindow 截图失败")
+        bmp_str = bmp.GetBitmapBits(True)
+        im = Image.frombuffer("RGB", (bmp.GetInfo()["bmWidth"], bmp.GetInfo()["bmHeight"]), bmp_str, "raw", "BGRX", 0, 1)
+        return im.copy()
+    finally:
+        save_dc.DeleteDC()
+        mfc_dc.DeleteDC()
+        win32gui.ReleaseDC(hwnd, hwnd_dc)
+        win32gui.DeleteObject(bmp.GetHandle())
+
+
+def _grab_detail(dh: int):
+    """详情窗口在前台无遮挡时的清晰原生截图。"""
+    import win32gui
+    from PIL import ImageGrab
+
+    l, t, r, b = win32gui.GetWindowRect(dh)
+    return ImageGrab.grab(bbox=(l, t, r, b), all_screens=True).convert("RGB")
+
+
+def _bring_detail_front(dh: int):
+    import win32gui
+
+    if win32gui.IsIconic(dh):
+        win32gui.ShowWindow(dh, 9)  # SW_RESTORE
+        time.sleep(0.8)
+    # HWND_TOP=0, SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW
+    win32gui.SetWindowPos(dh, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+    try:
+        win32gui.SetForegroundWindow(dh)
+    except Exception:
+        pass
+    time.sleep(0.5)
+
+
+def _find_windows_by_class(cls_name: str) -> list[int]:
+    import win32gui
+
+    out = []
+    win32gui.EnumWindows(
+        lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == cls_name else None) or True,
+        out,
+    )
+    return out
+
+
+def _get_render_hwnd(dh: int) -> int | None:
+    import win32gui
+
+    rhs = []
+    win32gui.EnumChildWindows(
+        dh,
+        lambda h, a: (a.append(h) if win32gui.GetClassName(h) == "Chrome_RenderWidgetHostHWND" else None) or True,
+        rhs,
+    )
+    return rhs[0] if rhs else None
+
+
+def _wheel(delta_units: int):
+    """标准系统滚轮事件（delta_units 为 120 的倍数，正上负下）。"""
+    _user32().mouse_event(0x0800, 0, 0, ctypes.c_ulong(int(delta_units) & 0xFFFFFFFF), 0)
+
+
+def _wheel_step_at_neutral(dh: int, delta_units: int):
+    """把物理光标放在详情左侧空白边距（非链接、非附件图标区）后滚一格。"""
+    import win32gui
+
+    dl, dt, _, _ = win32gui.GetWindowRect(dh)
+    _user32().SetCursorPos(dl + 40, dt + 260)
+    time.sleep(0.06)
+    _wheel(delta_units)
+
+
+def _ocr_lines_2x(image, ocr, tessdata_dir: str) -> list[tuple[int, int, int, int, str]]:
+    import csv
+    import io
+    import subprocess
+    import tempfile
+
+    w, h = image.size
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "up.png"
+        image.resize((w * 2, h * 2), __import__("PIL.Image", fromlist=["Image"]).LANCZOS).save(p)
+        proc = subprocess.run(
+            [
+                ocr.bin, str(p), "stdout", "-l", ocr.langs, "--psm", "11",
+                "--tessdata-dir", tessdata_dir, "-c", "tessedit_create_tsv=1",
+            ],
+            capture_output=True,
+            timeout=90,
+        )
+    rows = list(csv.DictReader(io.StringIO(proc.stdout.decode("utf-8", errors="replace")), delimiter="\t"))
+    groups: dict[tuple, list[dict]] = {}
+    for r in rows:
+        if r.get("level") != "5" or not (r.get("text") or "").strip():
+            continue
+        groups.setdefault((r["block_num"], r["par_num"], r["line_num"]), []).append(r)
+    out = []
+    for ws in groups.values():
+        ws.sort(key=lambda x: int(x["left"]))
+        txt = "".join(x["text"] for x in ws).replace(" ", "")
+        l = min(int(x["left"]) for x in ws) // 2
+        t = min(int(x["top"]) for x in ws) // 2
+        rr = max(int(x["left"]) + int(x["width"]) for x in ws) // 2
+        bb = max(int(x["top"]) + int(x["height"]) for x in ws) // 2
+        out.append((l, t, rr, bb, txt))
+    out.sort(key=lambda x: (x[1], x[0]))
+    return out
+
+
+def _read_detail_uia(render_hwnd: int, detail_left: int, detail_top: int) -> tuple[str, list[dict]]:
+    from uiautomation.uiautomation import _AutomationClient
+
+    inst = _AutomationClient.instance()
+    uia = inst.IUIAutomation
+    el = uia.ElementFromHandle(render_hwnd)
+    full_text = ""
+    tp_raw = el.GetCurrentPattern(10014)
+    if tp_raw:
+        from comtypes.gen.UIAutomationClient import IUIAutomationTextPattern
+
+        full_text = tp_raw.QueryInterface(IUIAutomationTextPattern).DocumentRange.GetText(-1) or ""
+
+    nodes: list[dict] = []
+    try:
+        els = el.FindAll(2, uia.CreateTrueCondition())
+        count = els.Length if isinstance(els.Length, int) else len(els)
+        for i in range(min(count, 1500)):
+            e = els.GetElement(i)
+            nm = (e.CurrentName or "").strip()
+            if not nm:
+                continue
+            r = e.CurrentBoundingRectangle
+            nodes.append({
+                "ct": e.CurrentControlType,
+                "name": nm,
+                "rect": [int(r.left - detail_left), int(r.top - detail_top), int(r.right - detail_left), int(r.bottom - detail_top)],
+            })
+    except Exception:
+        pass
+    return full_text, nodes
+
+
+def _visible_anchor_y(nodes: list[dict]) -> tuple | None:
+    """可见文本节点的位置签名（用于判断是否已滚动到顶/到底）。"""
+    vis = sorted(
+        (n["name"], int(round(n["rect"][1] / 10)))
+        for n in nodes
+        if _has_rect(n["rect"]) and 30 < n["rect"][1] < 580
+    )
+    return tuple(vis) if vis else None
+
+
+def _scroll_detail_to_top(dh: int, guard, max_steps: int = 14):
+    """小步向上滚动回顶部（每次滚 2 格，直到顶部字段锚点 y 稳定且不再上移）。"""
+    last_sig = None
+    still = 0
+    for _ in range(max_steps):
+        guard()
+        rh = _get_render_hwnd(dh)
+        dl, dt, _, _ = win32gui.GetWindowRect(dh)
+        _, nodes = _read_detail_uia(rh, dl, dt) if rh else ("", [])
+        lbl_y = next((n["rect"][1] for n in nodes if n["name"] in ("审批编号", "审批单号", "单据编号") and _has_rect(n["rect"])), None)
+        if lbl_y is not None and 95 <= lbl_y <= 160:
+            return
+        sig = _visible_anchor_y(nodes)
+        still = still + 1 if sig == last_sig else 0
+        if still >= 2 and lbl_y is not None:
+            return
+        last_sig = sig
+        _wheel_step_at_neutral(dh, +240)
+        time.sleep(0.9)
+    time.sleep(0.5)
+
+
+def _capture_stepwise_screens(dh: int, guard, shots_dir: Path, ext_id_hint: str, on_snapshot, max_screens: int = 8) -> list[str]:
+    """从顶部开始每次小滚约 1.5 格（-180）逐屏截图与读取，直到滚不动为止。"""
+    import win32gui
+
+    screens: list[str] = []
+    last_sig = None
+    same_count = 0
+    for idx in range(max_screens):
+        guard()
+        rh = _get_render_hwnd(dh)
+        dl, dt, _, _ = win32gui.GetWindowRect(dh)
+        full_text, nodes = _read_detail_uia(rh, dl, dt) if rh else ("", [])
+        sig = _visible_anchor_y(nodes)
+        if idx > 0 and sig is not None and sig == last_sig:
+            same_count += 1
+            if same_count >= 1:
+                break
+        else:
+            same_count = 0
+        last_sig = sig
+
+        on_snapshot(full_text, nodes)
+        im = _grab_detail(dh)
+        sp = shots_dir / f"{ext_id_hint}_part_{idx + 1:02d}.png"
+        im.save(sp)
+        screens.append(str(sp))
+
+        # 小步向下滚动（约 250px，相邻屏重叠一半左右，不跳内容）
+        _wheel_step_at_neutral(dh, -180)
+        time.sleep(1.1)
+    return screens
+
+
+def _find_download_icon_rect(dh: int, rh: int, cy: int, row_rect: list[int]) -> tuple[int, int, int, int] | None:
+    """光标已在附件行悬停后，从行右侧新出现的图标中匹配「下载」箭头。"""
+    from uiautomation.uiautomation import _AutomationClient
+
+    uia = _AutomationClient.instance().IUIAutomation
+    el = uia.ElementFromHandle(rh)
+    els = el.FindAll(2, uia.CreateTrueCondition())
+    icons = []
+    for i in range(els.Length if isinstance(els.Length, int) else len(els)):
+        e = els.GetElement(i)
+        if e.CurrentControlType != 50006:  # ImageControl
+            continue
+        r = e.CurrentBoundingRectangle
+        dl, dt, _, _ = __import__("win32gui").GetWindowRect(dh)
+        rel = [int(r.left - dl), int(r.top - dt), int(r.right - dl), int(r.bottom - dt)]
+        w, h = rel[2] - rel[0], rel[3] - rel[1]
+        if 10 <= w <= 24 and 10 <= h <= 24 and abs((rel[1] + rel[3]) / 2 - cy) <= 14 and rel[0] > 380:
+            icons.append(tuple(rel))
+    icons.sort(key=lambda x: x[0])
+    if not icons:
+        return None
+    if len(icons) == 1:
+        return icons[0]
+
+    im = _grab_detail(dh)
+    tmpl = _template_image()
+    t_bytes = tmpl.tobytes()
+
+    def score(ic):
+        c = im.crop(ic)
+        if c.size != tmpl.size:
+            c = c.resize(tmpl.size)
+        b_bytes = c.tobytes()
+        n = len(t_bytes)
+        return sum(abs(t_bytes[i] - b_bytes[i]) for i in range(0, n, 3)) / max(1, n // 3)
+
+    best = min(icons, key=score)
+    # 若模板分数不理想但有 3 个图标，下载通常是中间那个
+    if score(best) > 240 and len(icons) >= 3:
+        return icons[1]
+    return best
+
+
+def _bring_attachment_to_safe_band(dh: int, decl_name: str, guard, lo: int = 115, hi: int = 495, max_steps: int = 18):
+    """小步滚动附件行到不被底部输入框遮挡的安全区，返回 (nodes, row_rect, rh)。"""
+    import win32gui
+
+    last_cy = None
+    stall = 0
+    for _ in range(max_steps):
+        guard()
+        rh = _get_render_hwnd(dh)
+        if not rh:
+            return [], None, None
+        dl, dt, _, _ = win32gui.GetWindowRect(dh)
+        _, nodes = _read_detail_uia(rh, dl, dt)
+        rows = [n["rect"] for n in nodes if n["name"] == decl_name and _has_rect(n["rect"])]
+        if rows:
+            r = sorted(rows, key=lambda x: abs((x[1] + x[3]) / 2 - 300))[0]
+            cy = (r[1] + r[3]) / 2
+            if lo <= cy <= hi:
+                return nodes, r, rh
+            cy_key = round(cy)
+            stall = stall + 1 if cy_key == last_cy else 0
+            last_cy = cy_key
+            if stall >= 2:
+                return nodes, r, rh
+            # 行太靠下 -> 向上滚一点点（负 delta）；行太靠上 -> 向下滚一点点
+            delta = -120 if cy > hi else +120
+            _wheel_step_at_neutral(dh, delta)
+            time.sleep(0.85)
+        else:
+            _wheel_step_at_neutral(dh, -120)
+            time.sleep(0.85)
+    rh = _get_render_hwnd(dh)
+    dl, dt, _, _ = win32gui.GetWindowRect(dh)
+    _, nodes = _read_detail_uia(rh, dl, dt) if rh else ("", [])
+    return nodes, None, rh
+
+
+def _save_via_dialog(target_path: Path, timeout_sec: float = 45.0) -> bool:
+    """处理系统「另存为」对话框（WM_SETTEXT 写完整路径 + BM_CLICK 点保存），直存到项目目录。"""
+    import win32gui
+
+    user32 = _user32()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.exists():
+        try:
+            target_path.unlink()  # 仅清理我们自己上次同名下载的文件
+        except OSError:
+            pass
+
+    handled: set[int] = set()
+    start = time.time()
+    while time.time() - start < timeout_sec:
+        time.sleep(0.5)
+        dlgs = []
+        win32gui.EnumWindows(
+            lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770" else None) or True,
+            dlgs,
+        )
+        for dlg in dlgs:
+            title = win32gui.GetWindowText(dlg)
+            if "确认" in title or "Overwrite" in title or "Confirm" in title:
+                if dlg in handled:
+                    continue
+                kids = []
+                win32gui.EnumChildWindows(dlg, lambda k, a: a.append((k, win32gui.GetClassName(k), win32gui.GetWindowText(k))) or True, kids)
+                for k, cls, txt in kids:
+                    if cls == "Button" and ("是" in txt or "Yes" in txt or txt == "&Y"):
+                        user32.PostMessageW(k, 0x00F5, 0, 0)  # BM_CLICK
+                        handled.add(dlg)
+                        break
+            elif "另存" in title or "Save" in title:
+                if dlg in handled:
+                    continue
+                kids = []
+                win32gui.EnumChildWindows(dlg, lambda k, a: a.append((k, win32gui.GetClassName(k), win32gui.GetWindowText(k))) or True, kids)
+                edit_hwnd = None
+                save_btn = None
+                for k, cls, txt in kids:
+                    if cls == "Edit" and edit_hwnd is None:
+                        edit_hwnd = k
+                    if cls == "Button" and ("保存" in txt or "Save" in txt):
+                        save_btn = k
+                if edit_hwnd:
+                    user32.SendMessageW(edit_hwnd, 0x000C, 0, str(target_path))
+                    time.sleep(0.3)
+                    if save_btn:
+                        user32.PostMessageW(save_btn, 0x00F5, 0, 0)
+                    else:
+                        user32.PostMessageW(dlg, 0x0111, 1, 0)
+                    handled.add(dlg)
+
+        if target_path.exists() and target_path.stat().st_size > 0:
+            s1 = target_path.stat().st_size
+            time.sleep(1.0)
+            s2 = target_path.stat().st_size
+            rem = []
+            win32gui.EnumWindows(
+                lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770" and "另存" in win32gui.GetWindowText(h) else None) or True,
+                rem,
+            )
+            if s1 == s2 and not rem and s2 > 0:
+                return True
+
+    # 超时安全关闭仍残留的另存对话框
+    dlgs = []
+    win32gui.EnumWindows(
+        lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770" and "另存" in win32gui.GetWindowText(h) else None) or True,
+        dlgs,
+    )
+    for dlg in dlgs:
+        user32.PostMessageW(dlg, 0x0010, 0, 0)
+    return False
+
+
+def _build_cache_index() -> dict[str, list[tuple[Path, int]]]:
+    """索引企业微信本地文件缓存（含完整大小与落盘时间，供严格缓存匹配优先使用）。"""
+    index: dict[str, list[tuple[Path, int]]] = {}
+    users_root = Path("C:/Users")
+    if not users_root.is_dir():
+        return index
+    for user_dir in users_root.iterdir():
+        wx_dir = user_dir / "Documents" / "WXWork"
+        if not wx_dir.is_dir():
+            continue
+        try:
+            for uin_dir in wx_dir.iterdir():
+                cache_file = uin_dir / "Cache" / "File"
+                if not cache_file.is_dir():
+                    continue
+                for month_dir in cache_file.iterdir():
+                    if not month_dir.is_dir():
+                        continue
+                    try:
+                        for f in month_dir.iterdir():
+                            # Temp 目录是下载过程中的临时文件，不纳入缓存原件
+                            if not f.is_file() or month_dir.name.lower() == "temp":
+                                continue
+                            st = f.stat()
+                            if st.st_size > 0:
+                                index.setdefault(f.name.lower(), []).append((f, st.st_size, st.st_mtime))
+                    except PermissionError:
+                        continue
+        except PermissionError:
+            continue
+    return index
+
+
+def _match_cached_original(decl: dict, cache_index: dict[str, list[tuple[Path, int]]], dest_dir: Path) -> dict | None:
+    fname = Path(decl["name"]).name
+    cands = cache_index.get(fname.lower(), [])
+    if not cands:
+        return None
+    approx = _size_to_bytes(decl.get("size_text", ""))
+    chosen = None
+    if approx and approx > 0:
+        close = [(p, sz) for p, sz in cands if abs(sz - approx) <= max(4096, approx * 0.08)]
+        if close:
+            chosen = max(close, key=lambda x: x[0].stat().st_mtime)
+    if chosen is None and len(cands) == 1 and cands[0][1] > 0:
+        chosen = cands[0]
+    if chosen is None:
+        return None
+    src, _ = chosen
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dst = dest_dir / fname
+        shutil.copyfile(src, dst)
+        return {"name": fname, "path": str(dst)}
+    except Exception:
+        return None
+
+
+def _save_status(job_dir: Path, st: dict):
+    st["updated_at"] = time.time()
+    tmp = job_dir / "status.json.tmp"
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, job_dir / "status.json")
+
+
+def _client_origin_offset(hwnd: int) -> tuple[int, int]:
+    import win32gui
+
+    l, t, _, _ = win32gui.GetWindowRect(hwnd)
+    pt = wintypes.POINT(0, 0)
+    _user32().ClientToScreen(hwnd, ctypes.byref(pt))
+    return pt.x - l, pt.y - t
+
+
+def _download_declared_attachments(
+    dh: int, decls: list[dict], ext_id: str, job_dir: Path, cache_index: dict, guard, heartbeat, submit_time: str = ""
+) -> tuple[list[dict], dict[str, str]]:
+    """缓存严格命中优先（不碰鼠标），拿不准时才悬停走官方下载按钮，并全程恢复原光标位置。"""
+    import win32gui
+
+    user32 = _user32()
+    dl_files: list[dict] = []
+    notes: dict[str, str] = {}
+    if not decls:
+        return dl_files, notes
+
+    # 整理成 (path, size, mtime) 列表供严格匹配使用
+    flat_cache: list[tuple[Path, int, float]] = []
+    for entries in cache_index.values():
+        for item in entries:
+            if len(item) >= 3:
+                flat_cache.append((Path(item[0]), int(item[1]), float(item[2])))
+            else:
+                p, sz = Path(item[0]), int(item[1])
+                try:
+                    flat_cache.append((p, sz, p.stat().st_mtime))
+                except OSError:
+                    pass
+
+    cur_saved = wintypes.POINT(0, 0)
+    user32.GetCursorPos(ctypes.byref(cur_saved))
+    exclude_paths: set[str] = set()
+    brought_front = False
+
+    used_names: set[str] = set()
+    try:
+        for idx, decl in enumerate(decls):
+            guard()
+            safe_name = Path(decl["name"]).name or f"att_{idx + 1}"
+            base_stem, ext = os.path.splitext(safe_name)
+            candidate = safe_name
+            n = 2
+            while candidate.lower() in used_names:
+                candidate = f"{base_stem}_{n}{ext}"
+                n += 1
+            used_names.add(candidate.lower())
+
+            target_file = job_dir / "downloads" / ext_id / candidate
+            got_path = None
+
+            # 1) 优先严格缓存匹配：命中即直接复制，完全不碰鼠标和下载弹窗
+            cached_p, reason = match_cached_attachment_strict(
+                decl, flat_cache, submit_time=submit_time, exclude_paths=exclude_paths
+            )
+            if cached_p is not None:
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cached_p, target_file)
+                exclude_paths.add(str(cached_p).lower())
+                dl_files.append({"name": safe_name, "path": str(target_file)})
+                notes[decl["name"]] = reason
+                heartbeat(f"附件 {idx + 1}/{len(decls)} 从本地缓存精确匹配原件（未操作鼠标）：{safe_name}")
+                continue
+
+            # 2) 缓存拿不准/没有：短暂借光标悬停走该单据自己的官方下载按钮，用完立刻恢复光标
+            notes[decl["name"]] = reason + "，改用详情页下载按钮获取"
+            if not brought_front:
+                _bring_detail_front(dh)
+                _scroll_detail_to_top(dh, guard)
+                brought_front = True
+            dl, dt, _, _ = win32gui.GetWindowRect(dh)
+            _, r, rh = _bring_attachment_to_safe_band(dh, decl["name"], guard)
+            if r and rh:
+                try:
+                    cy = int(round((r[1] + r[3]) / 2))
+                    row_x = min(max(int(r[0]) + 45, 215), 465)
+                    icon_rect = None
+                    for attempt in range(2):
+                        guard()
+                        user32.SetCursorPos(dl + row_x + attempt * 6, dt + cy)
+                        time.sleep(0.8)
+                        icon_rect = _find_download_icon_rect(dh, rh, cy, r)
+                        # 悬停完立即恢复用户原光标位置
+                        user32.SetCursorPos(cur_saved.x, cur_saved.y)
+                        if icon_rect:
+                            break
+                    if icon_rect:
+                        icx = (icon_rect[0] + icon_rect[2]) // 2
+                        icy = (icon_rect[1] + icon_rect[3]) // 2
+                        heartbeat(f"缓存未命中，正在下载附件 {idx + 1}/{len(decls)}：{safe_name}")
+                        user32.SetCursorPos(dl + icx, dt + icy)
+                        time.sleep(0.3)
+                        rh_now = _get_render_hwnd(dh) or rh
+                        _post_click_screen_on_render(rh_now, dl + icx, dt + icy)
+                        user32.SetCursorPos(cur_saved.x, cur_saved.y)
+                        if _save_via_dialog(target_file, timeout_sec=45.0):
+                            got_path = target_file
+                            exclude_paths.add(str(target_file).lower())
+                        else:
+                            notes[decl["name"]] = notes[decl["name"]] + "；点击下载后未在限定时间内完成另存"
+                    else:
+                        notes[decl["name"]] = notes[decl["name"]] + "；悬停后未识别到下载按钮"
+                except Exception as ex:
+                    user32.SetCursorPos(cur_saved.x, cur_saved.y)
+                    notes[decl["name"]] = notes[decl["name"]] + f"；下载异常：{str(ex)[:80]}"
+
+            if got_path and Path(got_path).exists() and Path(got_path).stat().st_size > 0:
+                dl_files.append({"name": safe_name, "path": str(got_path)})
+            heartbeat(f"附件 {idx + 1}/{len(decls)} 处理完成：{'已获取原件' if got_path else '未获取原件'}（{safe_name}）")
+    finally:
+        user32.SetCursorPos(cur_saved.x, cur_saved.y)
+    return dl_files, notes
+
+
+def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 4.2) -> dict:
+    _require_windows()
+    import win32gui
+
+    import comtypes
+    from core.config import load_config
+    from core.platform_tools import resolve_tessdata_dir, resolve_tesseract_bin
+    from ingestion.ocr import TesseractOCR
+    from orchestration.runner import BatchRunner
+
+    comtypes.CoInitialize()
+    job_dir.mkdir(parents=True, exist_ok=True)
+    max_cards = max(1, min(int(max_cards), 20))
+    st = {
+        "job_id": job_id,
+        "running": True,
+        "done": False,
+        "ok": False,
+        "stage": "INIT",
+        "message": "正在准备只读采集环境…",
+        "processed": 0,
+        "total": max_cards,
+        "count": 0,
+        "run_id": "",
+        "started_at": time.time(),
+    }
+    _save_status(job_dir, st)
+
+    detail_hwnds_to_close: set[int] = set()
+    catalog: dict[str, dict] = {}
+    old_cursor = wintypes.POINT(0, 0)
+    _user32().GetCursorPos(ctypes.byref(old_cursor))
+
+    def guard():
+        if has_login_window():
+            raise RuntimeError("检测到企业微信登录/安全验证窗口，采集已自动停止（未点击任何确认按钮）。请手动完成验证后再试。")
+
+    def heartbeat(msg: str):
+        st["message"] = msg
+        _save_status(job_dir, st)
+
+    try:
+        guard()
+        heartbeat("正在定位企业微信主窗口…")
+        mains = _find_windows_by_class("WeWorkWindow")
+        if not mains:
+            raise RuntimeError("未找到已登录的企业微信主窗口，请先登录企业微信并保持主窗口存在。")
+        main_hwnd = mains[0]
+        if win32gui.IsIconic(main_hwnd):
+            _user32().PostMessageW(main_hwnd, 0x0112, 0xF120, 0)
+            time.sleep(2.0)
+
+        for dh in _find_windows_by_class("ApprovalCefBrowserWindow"):
+            _user32().PostMessageW(dh, 0x0010, 0, 0)
+        time.sleep(1.0)
+
+        cfg = load_config()
+        tess_bin = resolve_tesseract_bin(cfg)
+        tess_dir = resolve_tessdata_dir(cfg.get("ocr", {}), tess_bin, cfg["app"]["data_dir"])
+        ocr_cfg = {**cfg.get("ocr", {}), "tessdata_dir": tess_dir}
+        ocr = TesseractOCR({**cfg, "ocr": ocr_cfg})
+
+        cache_index = _build_cache_index()
+        time.sleep(2.5)
+        guard()
+
+        im_main = _print_window(main_hwnd)
+        lines = _ocr_lines_2x(im_main, ocr, tess_dir)
+        nav_hits = [
+            (l, t, rr, bb) for (l, t, rr, bb, txt) in lines
+            if 80 < l < 250 and (txt == "审批" or txt.startswith("审批")) and (bb - t) <= 28
+        ]
+        ox, oy = _client_origin_offset(main_hwnd)
+        if nav_hits:
+            l, t, rr, bb = nav_hits[0]
+            guard()
+            _post_click(main_hwnd, (l + 25) - ox, (t + bb) // 2 - oy)
+            heartbeat("已后台打开「审批」会话，正在读取审批卡片…")
+            time.sleep(interval_sec)
+            guard()
+
+        # 先小步滚到消息列表最底部（最底部时间最新），再取最靠下的一张完整卡片标题
+        ml0, mt0, _, _ = win32gui.GetWindowRect(main_hwnd)
+        wheel_lp = (((mt0 + 420) & 0xFFFF) << 16) | ((ml0 + 660) & 0xFFFF)
+        wheel_wp = ((-120 & 0xFFFF) << 16)
+        for _ in range(30):
+            _user32().PostMessageW(main_hwnd, 0x020A, wheel_wp, wheel_lp)
+            time.sleep(0.12)
+        time.sleep(2.0)
+        guard()
+        im_main = _print_window(main_hwnd)
+        lines = _ocr_lines_2x(im_main, ocr, tess_dir)
+
+        bad_words = ("同意", "驳回", "金额", "类型", "事由", "凭证", "全部", "更多", "状态")
+        title_cands = [
+            (l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines
+            if l > 440 and 35 < t < 680 and (bb - t) >= 12
+            and ("申请" in txt or "报销" in txt or "费用" in txt or "采购" in txt)
+            and not any(bw in txt for bw in bad_words)
+            and not re.search(r"\d+\.\d{2}", txt)
+        ]
+        if title_cands:
+            usable = [c for c in title_cands if c[3] < 690] or title_cands
+            l, t, rr, bb, _ = usable[-1]
+            click_x = min(max(l + 30, 520), rr - 10)
+            click_y = (t + bb) // 2
+        else:
+            click_x, click_y = 560, 291
+
+        guard()
+        _post_click(main_hwnd, click_x - ox, click_y - oy)
+
+        detail_hwnd = None
+        for _ in range(20):
+            time.sleep(0.5)
+            guard()
+            cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
+            if cefs:
+                detail_hwnd = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
+                break
+        if not detail_hwnd:
+            raise RuntimeError("未打开审批详情窗口（请确认「审批」会话中有可见的审批卡片）。")
+        detail_hwnds_to_close.add(detail_hwnd)
+        time.sleep(2.5)
+
+        db_path = Path(cfg["app"]["data_dir"]) / "database" / "auditor.db"
+        existing_ids = load_existing_approval_ids(db_path)
+        shots_dir = job_dir / "shots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
+        # 从最底部最新单据开始，按时间倒序（详情底部「>」）往更早的单据逐张检查：
+        # 每打开一张先只读审批编号查库；已存在（或本次已采过）立即结束，不存在才解析与下载附件。
+        visited_count = 0
+        for idx in range(max_cards):
+            guard()
+            cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
+            if not cefs:
+                break
+            detail_hwnd = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
+            _bring_detail_front(detail_hwnd)
+            rh = _get_render_hwnd(detail_hwnd)
+            if not rh:
+                break
+
+            # 1) 回到详情顶部，轻量读取审批编号并立即查重（不截图、不下载附件）
+            _scroll_detail_to_top(detail_hwnd, guard)
+            dl, dt, _, _ = win32gui.GetWindowRect(detail_hwnd)
+            full_text_first, nodes_first = _read_detail_uia(rh, dl, dt)
+            ext_id0 = extract_approval_no(nodes_first, full_text_first)
+            if not ext_id0:
+                raise RuntimeError(f"第 {visited_count + 1} 张单据未能识别审批编号，已安全停止采集。")
+            visited_count += 1
+
+            if ext_id0 in existing_ids:
+                msg = (
+                    f"最新单据（{ext_id0}）已抓取过，本次无需执行，已结束。"
+                    if not catalog
+                    else f"单据 {ext_id0} 已存在（此前已抓取），按时间倒序查找结束，本次新采集 {len(catalog)} 张。"
+                )
+                st["message"] = msg
+                heartbeat(msg)
+                break
+            if ext_id0 in catalog:
+                msg = f"已遍历回到本次刚采集的单据 {ext_id0}，自动结束翻页（本次新采集 {len(catalog)} 张）。"
+                st["message"] = msg
+                heartbeat(msg)
+                break
+
+            heartbeat(f"审批编号 {ext_id0} 尚未抓取，正在解析详情…")
+            ext_id_hint = ext_id0
+
+            snaps: list[dict] = []
+
+            def on_snap(ft, nd):
+                snaps.append(parse_windows_detail(nd, ft))
+
+            screenshot_paths = _capture_stepwise_screens(detail_hwnd, guard, shots_dir, ext_id_hint, on_snap, max_screens=8)
+            parsed = merge_parsed_snapshots(snaps) if snaps else parse_windows_detail(nodes_first, full_text_first)
+            ext_id = parsed["external_approval_id"] or ext_id0
+            if not ext_id:
+                raise RuntimeError(f"第 {idx + 1} 单未能识别审批编号，已安全停止采集。")
+
+            # 2) 逐个附件：严格缓存命中直接复制；拿不准才短暂悬停下载（全程恢复鼠标位置）
+            biz_files, att_notes = _download_declared_attachments(
+                detail_hwnd, parsed["declared_attachments"], ext_id, job_dir, cache_index, guard,
+                lambda m, n=idx: heartbeat(f"[第 {n + 1} 单 {ext_id}] {m}"),
+                submit_time=parsed.get("submit_time") or "",
+            )
+            _bring_detail_front(detail_hwnd)
+            _scroll_detail_to_top(detail_hwnd, guard)
+
+            transcript_text = "\n".join(
+                ["来源：Windows 企业微信只读详情（分段 UIA 原文）"]
+                + [f"{k}：{v}" for k, v in (parsed.get("kv") or {}).items()]
+                + [f"声明附件 {i + 1}：{d['name']}（{d.get('size_text') or ''}）" + (f" [{att_notes[d['name']]}]" if d["name"] in att_notes else "") for i, d in enumerate(parsed["declared_attachments"])]
+            )
+            entry = build_catalog_entry(parsed, biz_files, screenshot_paths, transcript_text)
+            catalog[ext_id] = entry
+
+            st.update({
+                "processed": idx + 1,
+                "count": len(catalog),
+                "message": f"已完整采集 {len(catalog)} 张真实单据（最新：{parsed['card_title']} {ext_id}，附件原件 {len(biz_files)}/{len(parsed['declared_attachments'])}，分段截图 {len(screenshot_paths)} 张）",
+            })
+            _save_status(job_dir, st)
+
+            if idx + 1 >= max_cards:
+                st["message"] = f"已达到本次抓取上限（{max_cards} 张），共采集 {len(catalog)} 张新单据。"
+                break
+
+            # 3) 翻更旧的一页「>」（最新在最底部，> 方向为时间倒序），并限速
+            time.sleep(interval_sec + random.uniform(0, 1.3))
+            guard()
+            _scroll_detail_to_top(detail_hwnd, guard)
+            rh_now = _get_render_hwnd(detail_hwnd) or rh
+            dl, dt, _, _ = win32gui.GetWindowRect(detail_hwnd)
+            _post_click_screen_on_render(rh_now, dl + 116, dt + 610)
+
+            changed = False
+            for _ in range(14):
+                time.sleep(1.0)
+                guard()
+                rh_now = _get_render_hwnd(detail_hwnd) or rh
+                try:
+                    new_text, new_nodes = _read_detail_uia(rh_now, *win32gui.GetWindowRect(detail_hwnd)[:2])
+                    new_id = extract_approval_no(new_nodes, new_text)
+                except Exception:
+                    new_id = ""
+                if new_id and new_id != ext_id:
+                    changed = True
+                    break
+            if not changed:
+                st["message"] = f"已到当前可见审批列表末尾（共采集 {len(catalog)} 张）。"
+                break
+            time.sleep(2.0)
+
+        if not catalog:
+            if not st.get("message") or st["stage"] == "INIT":
+                st["message"] = "本次没有新单据需要抓取，已结束。"
+            # 没有新单据属于正常增量结果：直接结束，不跑核验流水线，也不报错
+            st.update({
+                "running": False,
+                "done": True,
+                "ok": True,
+                "stage": "NO_NEW",
+                "count": 0,
+                "run_id": "",
+            })
+            _save_status(job_dir, st)
+            return st
+        _save_status(job_dir, st)
+
+        (job_dir / "catalog.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+        st.update({"stage": "AUDITING", "message": f"采集完成，正在对 {len(catalog)} 张真实单据与附件原件执行规则核验与解析…"})
+        _save_status(job_dir, st)
+
+        cfg["automation"]["simulate_action_delay_ms"] = 0
+        runner = BatchRunner(cfg, catalog, source_app="wecom_win_live")
+
+        # 全新实时采集批次：清理本来源同编号的历史派生缓存行并重置为 PENDING，确保新抓到的详情与附件原件入库
+        from sqlalchemy import delete, select
+        from persistence.db import (
+            Approval, ApprovalField, ApprovalFlow, Attachment,
+            AuditEvidence, AuditResult, ExtractedDocument, ExtractedField,
+            FileNode, ReviewHistory,
+        )
+
+        ext_ids = list(catalog.keys())
+        with runner.Session() as s:
+            pks = list(s.scalars(select(Approval.id).where(Approval.source_app == "wecom_win_live", Approval.external_approval_id.in_(ext_ids))).all())
+            if pks:
+                result_ids = list(s.scalars(select(AuditResult.id).where(AuditResult.approval_id.in_(pks))).all())
+                if result_ids:
+                    s.execute(delete(AuditEvidence).where(AuditEvidence.audit_result_id.in_(result_ids)))
+                s.execute(delete(AuditResult).where(AuditResult.approval_id.in_(pks)))
+                s.execute(delete(ReviewHistory).where(ReviewHistory.approval_id.in_(pks)))
+                s.execute(delete(ExtractedField).where(ExtractedField.approval_id.in_(pks)))
+                s.execute(delete(ExtractedDocument).where(ExtractedDocument.approval_id.in_(pks)))
+                s.execute(delete(FileNode).where(FileNode.approval_id.in_(pks)))
+                s.execute(delete(Attachment).where(Attachment.approval_id.in_(pks)))
+                s.execute(delete(ApprovalField).where(ApprovalField.approval_id.in_(pks)))
+                s.execute(delete(ApprovalFlow).where(ApprovalFlow.approval_id.in_(pks)))
+                for ap in s.scalars(select(Approval).where(Approval.id.in_(pks))).all():
+                    entry = catalog.get(ap.external_approval_id)
+                    ap.pipeline_status = "PENDING"
+                    if entry:
+                        ap.applicant = entry["applicant"]
+                        ap.approval_type = entry["approval_type"]
+                        ap.department = entry["department"]
+                        ap.amount = entry["amount"]
+                s.commit()
+
+        res = runner.run(trigger="win_live_readonly", inject_transient_fault=False)
+        st.update({
+            "running": False,
+            "done": True,
+            "ok": True,
+            "stage": "DONE",
+            "run_id": res.get("run_id", ""),
+            "count": len(catalog),
+            "message": f"真实只读采集完成：共 {len(catalog)} 张单据，已生成核验结果与报告。",
+        })
+        _save_status(job_dir, st)
+        return st
+    except Exception as exc:
+        st.update({
+            "running": False,
+            "done": True,
+            "ok": False,
+            "stage": "ERROR",
+            "message": str(exc)[:500],
+        })
+        _save_status(job_dir, st)
+        raise
+    finally:
+        _user32().SetCursorPos(old_cursor.x, old_cursor.y)
+        for dh in detail_hwnds_to_close:
+            try:
+                if win32gui.IsWindow(dh):
+                    _user32().PostMessageW(dh, 0x0010, 0, 0)
+            except Exception:
+                pass
+        try:
+            comtypes.CoUninitialize()
+        except Exception:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Windows 企业微信真实只读采集")
+    parser.add_argument("--job-dir", required=True)
+    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--max-cards", type=int, default=10)
+    parser.add_argument("--interval", type=float, default=4.2)
+    args = parser.parse_args()
+    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,9 +1,9 @@
 {
-  "name": "wecom-auditor-mac-mvp",
-  "version": "0.1.0",
+  "name": "wecom-auditor-mvp",
+  "version": "1.0.0",
   "private": true,
-  "description": "企业微信审批自动化采集与核验平台 - Mac MVP 本地预览",
+  "description": "企业微信审批自动化采集与核验平台 - 本地预览（Windows / macOS）",
   "scripts": {
-    "dev": ".venv/bin/python app/dev_server.py"
+    "dev": "node scripts/dev.mjs"
   }
 }

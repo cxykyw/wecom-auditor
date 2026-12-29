@@ -38,6 +38,18 @@ def test_zip_slip_rejected_and_nothing_escapes(tmp_path):
     assert list(dest.rglob("*.txt")) == []
 
 
+def test_zip_normal_extract_with_chinese_path(tmp_path):
+    z = tmp_path / "normal.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("报销材料/发票一.txt", "金额 100.00")
+    dest = tmp_path / "unpack_ok"
+    budget = {"paths": [], "bytes": 0}
+    out = expand_zip_safely(z, dest, depth=0, max_depth=5, max_single_mb=10, max_ratio=500, budget=budget, max_files=100, max_total_mb=50)
+    assert len(out) == 1
+    assert Path(out[0][1]).is_file()
+    assert Path(out[0][1]).read_text(encoding="utf-8") == "金额 100.00"
+
+
 def test_local_ocr_invoice_fields():
     from samples.generator import make_invoice_png
 
@@ -61,6 +73,14 @@ def test_money_normalization_decimal():
     assert parse_money("¥2,580.00") == Decimal("2580.00")
     assert normalize_invoice_no(" 2431 2000 ") == "24312000"
     assert normalize_date("2026年12月18日") == "2026-12-18"
+
+
+def test_rar_listing_gbk_fallback_decode():
+    from ingestion.archive import _decode_rar_listing, filter_rar_members
+
+    raw = "新建文件夹/发票A.pdf\r\n新建文件夹/\r\n".encode("gbk")
+    names = filter_rar_members(_decode_rar_listing(raw).splitlines())
+    assert names == ["新建文件夹/发票A.pdf"]
 
 
 def test_rar_member_filter_and_magic(tmp_path):

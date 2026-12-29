@@ -53,27 +53,46 @@ def main():
 
 
 def doctor(cfg: dict):
+    from adapters.wecom_mac.mac_bridge import APP_PATH
     from core.config import ensure_data_dirs
+    from core.platform_tools import (
+        platform_name,
+        resolve_pdftoppm_bin,
+        resolve_tessdata_dir,
+        resolve_tesseract_bin,
+        valid_traineddata,
+    )
 
     dirs = ensure_data_dirs(cfg)
     ocr = cfg.get("ocr", {})
-    tess_bin = ocr.get("tesseract_bin", "/opt/homebrew/bin/tesseract")
-    pdftoppm_bin = ocr.get("pdftoppm_bin", "/opt/homebrew/bin/pdftoppm")
+    tess_bin = resolve_tesseract_bin(cfg)
+    pdftoppm_bin = resolve_pdftoppm_bin(cfg)
+    tessdata_dir = Path(resolve_tessdata_dir(ocr, tess_bin, cfg.get("app", {}).get("data_dir")))
+    plat = platform_name()
+    tesseract_ok = Path(tess_bin).is_file() or shutil.which("tesseract") is not None
+    pdftoppm_ok = Path(pdftoppm_bin).is_file() or shutil.which("pdftoppm") is not None
     checks = [
         ("Python", sys.version.split()[0], sys.version_info >= (3, 11)),
-        ("Tesseract OCR", tess_bin, Path(tess_bin).exists() or shutil.which("tesseract") is not None),
-        ("中文 OCR 模型 chi_sim", str(Path(ocr.get("tessdata_dir", "")) / "chi_sim.traineddata"), (Path(ocr.get("tessdata_dir", "")) / "chi_sim.traineddata").exists()),
-        ("PDF 渲染器 pdftoppm", pdftoppm_bin, Path(pdftoppm_bin).exists() or shutil.which("pdftoppm") is not None),
+        ("Tesseract OCR", tess_bin, tesseract_ok),
+        ("中文 OCR 模型 chi_sim", str(tessdata_dir / "chi_sim.traineddata"), valid_traineddata(tessdata_dir / "chi_sim.traineddata")),
+        ("PDF 渲染器 pdftoppm", pdftoppm_bin, pdftoppm_ok),
         ("数据目录可写", str(dirs["root"]), dirs["root"].exists()),
     ]
-    print("== Mac MVP 环境自检 ==")
+    print(f"== {plat} 版环境自检 ==")
     all_ok = True
     for name, detail, ok in checks:
         all_ok = all_ok and ok
         print(f"  [{'OK' if ok else 'FAIL'}] {name}: {detail}")
-    wecom_installed = Path("/Applications/企业微信.app").exists()
-    print(f"  [INFO] Mac 企业微信客户端: {'已安装' if wecom_installed else '未安装（当前为个人微信/其他环境）'}")
-    print("  [边界] 按说明书第 16 章，正式桌面 UIA RPA 以 Windows 11 为验收环境；Mac MVP 提供模拟适配器 + 本地材料导入 + Mac 企业微信只读桥接（截图 OCR 免权限、授权后导出 AX 控件树）。")
+    if plat == "Windows":
+        from adapters.wecom_win.win_bridge import is_wecom_installed
+
+        wecom_installed = is_wecom_installed()
+        print(f"  [INFO] 企业微信客户端: {'已安装' if wecom_installed else '未安装或未检测到'}")
+        print("  [边界] Windows 版支持后台只读采集真实审批（PostMessage+UIA，非注入键鼠、限速防风控、安全弹窗熔断）、本地材料导入与截图 OCR；仅只读不审批。")
+    else:
+        wecom_installed = APP_PATH.exists()
+        print(f"  [INFO] Mac 企业微信客户端: {'已安装' if wecom_installed else '未安装'}")
+        print("  [边界] Mac MVP 提供模拟适配器 + 本地材料导入 + Mac 企业微信只读桥接。")
     if not all_ok:
         sys.exit(2)
 

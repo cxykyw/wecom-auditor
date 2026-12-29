@@ -5,6 +5,8 @@ import io
 import subprocess
 from pathlib import Path
 
+from core.platform_tools import resolve_tessdata_dir, resolve_tesseract_bin
+
 
 class TesseractOCR:
     """本地离线 OCR：只调用本机 tesseract 进程，不上传任何图像。"""
@@ -13,8 +15,8 @@ class TesseractOCR:
 
     def __init__(self, cfg: dict):
         ocr_cfg = cfg.get("ocr", {})
-        self.bin = ocr_cfg.get("tesseract_bin", "tesseract")
-        self.tessdata_dir = ocr_cfg.get("tessdata_dir", "")
+        self.bin = resolve_tesseract_bin(cfg)
+        self.tessdata_dir = resolve_tessdata_dir(ocr_cfg, self.bin, cfg.get("app", {}).get("data_dir"))
         self.langs = ocr_cfg.get("languages", "chi_sim+eng")
         self.timeout = int(ocr_cfg.get("timeout_sec", 90))
 

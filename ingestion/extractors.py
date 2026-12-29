@@ -14,6 +14,7 @@ from pptx import Presentation
 from pypdf import PdfReader
 
 from audit.normalize import extract_candidates_from_blocks, fmt_money, parse_money, supplement_invoice_candidates
+from core.platform_tools import resolve_pdftoppm_bin
 from ingestion.files import sha256_file
 
 PARSER_VERSION = "1.0.0"
@@ -29,7 +30,7 @@ def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], b
     pages: list[dict] = []
     ocr_used = False
     min_chars = int(cfg.get("ocr", {}).get("min_pdf_text_chars", 12))
-    pdftoppm = cfg.get("ocr", {}).get("pdftoppm_bin", "pdftoppm")
+    pdftoppm = resolve_pdftoppm_bin(cfg)
     for idx, page in enumerate(reader.pages):
         try:
             text = (page.extract_text() or "").strip()

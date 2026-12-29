@@ -3,14 +3,18 @@ from __future__ import annotations
 import json
 import plistlib
 import re
+import sys
 import subprocess
 import time
 import uuid
 from pathlib import Path
 
-import AppKit
-import ApplicationServices as AS
-import Quartz
+if sys.platform == "darwin":
+    import AppKit
+    import ApplicationServices as AS
+    import Quartz
+else:  # 非 macOS 平台允许导入纯文本解析函数（如 extract_form_hints_from_text）
+    AppKit = AS = Quartz = None
 
 BUNDLE_ID = "com.tencent.WeWorkMac"
 APP_PATH = Path("/Applications/企业微信.app")
@@ -27,7 +31,24 @@ def _get_app_version() -> str:
     return ""
 
 
+def _require_darwin():
+    if sys.platform != "darwin":
+        raise RuntimeError("该桥接能力基于 macOS 专属 API，仅在 macOS 下可用。")
+
+
 def get_status() -> dict:
+    if sys.platform != "darwin":
+        return {
+            "installed": False,
+            "version": "",
+            "bundle_id": BUNDLE_ID,
+            "running": False,
+            "pids": [],
+            "ax_trusted": False,
+            "screen_trusted": False,
+            "windows": [],
+            "bridge_supported": False,
+        }
     running_apps = [
         a for a in AppKit.NSWorkspace.sharedWorkspace().runningApplications()
         if a.bundleIdentifier() == BUNDLE_ID
@@ -68,6 +89,7 @@ def get_status() -> dict:
 
 
 def prompt_or_open_settings(kind: str):
+    _require_darwin()
     if kind == "ax_prompt":
         opts = {str(AS.kAXTrustedCheckOptionPrompt): True}
         AS.AXIsProcessTrustedWithOptions(opts)
@@ -86,6 +108,7 @@ def prompt_or_open_settings(kind: str):
 
 
 def find_main_window() -> dict:
+    _require_darwin()
     st = get_status()
     if not st["running"]:
         raise RuntimeError("企业微信未在运行，请先启动并登录企业微信。")
@@ -151,6 +174,7 @@ def extract_form_hints_from_text(text: str) -> dict:
 
 
 def dump_ax_tree(data_dir: str | Path, max_nodes: int = 1600, max_depth: int = 7) -> dict:
+    _require_darwin()
     if not AS.AXIsProcessTrusted():
         raise RuntimeError("尚未授予辅助功能权限。请点击「触发辅助功能授权」并在系统设置中勾选对应程序，重启本地服务后再导出。")
     st = get_status()

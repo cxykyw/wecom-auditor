@@ -367,6 +367,7 @@ input, select, textarea { font-family: inherit; }
 .wc-child-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 3px 0; color: #4b5563; }
 .wc-child-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .wc-child-row .link-btn { flex-shrink: 0; }
+.child-preview-row:hover { background: #eef3fb; color: var(--primary); }
 
 .wc-flow { padding: 6px 0 2px; }
 .wc-flow-node { position: relative; display: flex; gap: 13px; padding-bottom: 18px; }

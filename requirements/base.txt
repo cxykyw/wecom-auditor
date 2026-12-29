@@ -8,6 +8,10 @@ python-pptx==1.0.2
 reportlab==5.2.0
 Pillow==13.0.0
 
-; macOS 只读窗口/辅助功能诊断（非 Mac 平台忽略）
+# macOS 只读窗口/辅助功能诊断（非 Mac 平台忽略）
 pyobjc-framework-Quartz==13.1; sys_platform == "darwin"
 pyobjc-framework-ApplicationServices==13.1; sys_platform == "darwin"
+
+# Windows 只读桥接（仅 Windows 安装）
+uiautomation>=2.0.29,<3; sys_platform == "win32"
+pywin32>=306; sys_platform == "win32"

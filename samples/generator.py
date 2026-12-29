@@ -13,7 +13,14 @@ from reportlab.pdfgen import canvas
 
 from core.config import PROJECT_ROOT
 
-FONT_PATH = "/System/Library/Fonts/STHeiti Medium.ttc"
+_FONT_CANDIDATES = [
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+]
+FONT_PATH = next((p for p in _FONT_CANDIDATES if Path(p).is_file()), _FONT_CANDIDATES[0])
 FONT_REGISTERED = False
 
 

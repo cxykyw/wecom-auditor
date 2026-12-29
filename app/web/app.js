@@ -92,6 +92,7 @@ async function init() {
 
   const boot = await api('/api/bootstrap');
   state.doctor = boot.doctor;
+  applyPlatformUI(boot.doctor);
   renderDoctor(boot.doctor);
   state.runId = boot.latest_run_id || '';
   await loadRunsSelect(boot.latest_run_id);
@@ -133,18 +134,52 @@ function isEditingDetail() {
 let liveFetchTimer = null;
 let liveFetchClearTimer = null;
 
+function applyPlatformUI(doc) {
+  if (!doc || doc.platform !== 'Windows') return;
+  document.querySelectorAll('.nav-tab[data-page="import"], .nav-tab[data-page="sim"]').forEach(el => { el.style.display = ''; });
+  const btnFetch = document.getElementById('btnFetchLive');
+  if (btnFetch) btnFetch.textContent = '开始抓取';
+  const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  setText('bridgeCardTitle', '连接本机真实企业微信（Windows 后台只读采集）');
+  setText('bridgeCardDesc', '后台 PostMessage 消息 + 系统只读接口读取真实审批详情（不点同意/驳回、不注入键盘鼠标、不碰剪贴板），采完自动走规则核验与 AI 复核。');
+  document.querySelectorAll('.mac-only-action').forEach(el => { el.style.display = 'none'; });
+  const actions = document.querySelector('.mac-actions');
+  if (actions && !document.getElementById('btnWinLiveCard')) {
+    const b = document.createElement('button');
+    b.id = 'btnWinLiveCard';
+    b.className = 'btn btn-wecom';
+    b.textContent = '后台抓取真实审批单';
+    b.onclick = () => { switchPage('workbench'); startLiveFetch(); };
+    actions.insertBefore(b, actions.firstChild);
+  }
+  const tip = document.getElementById('bridgeTip');
+  if (tip) tip.innerHTML = 'Windows 使用提示：点击上方「后台抓取真实审批单」或工作台顶栏「开始抓取」，程序会在后台逐单读取审批详情文本（限速约 5 秒/单，默认最多 10 单），期间请勿操作企业微信窗口。若客户端弹出安全验证窗口会自动熔断停止。下方截图 OCR 与手动导入仍可直接使用。';
+  const folderInput = document.getElementById('impFolder');
+  if (folderInput) folderInput.placeholder = '例如 D:\\材料\\某次报销材料（文件夹内所有文件都会纳入核验）';
+  setText('doctorTitle', 'Windows 运行环境自检');
+  setText('boundaryTitle', 'Windows 端真实企业微信如何接入？');
+  setText('boundaryDesc', '当前已支持后台只读采集真实审批列表/详情字段/流程与本地已缓存附件原件（不注入全局键鼠、不复制剪贴板、遇到安全验证自动停止），并接入规则核验与 AI 复核。');
+}
+
 async function startLiveFetch() {
+  if (state.doctor && !['macOS', 'Windows'].includes(state.doctor.platform)) {
+    switchPage('import');
+    toast('当前系统请在此页上传截图或导入票据材料进行核验', 6000);
+    return;
+  }
   if (liveFetchTimer) return;
   const btn = document.getElementById('btnFetchLive');
   const stEl = document.getElementById('fetchStatus');
+  const isWin = state.doctor && state.doctor.platform === 'Windows';
   try {
     const st = await api('/api/mac-wecom/status');
     if (!st.running) { toast('请先打开并登录企业微信，再点开始抓取'); return; }
     clearTimeout(liveFetchClearTimer);
     btn.disabled = true;
     btn.textContent = '抓取中…';
-    stEl.textContent = '正在启动，抓取期间请勿遮挡企业微信窗口…';
-    const res = await postJson('/api/mac-wecom/fetch', { max_cards: 20 });
+    stEl.textContent = isWin ? '后台只读抓取真实审批中，请勿操作企业微信界面…' : '正在启动，抓取期间请勿遮挡企业微信窗口…';
+    const res = await postJson('/api/mac-wecom/fetch', { max_cards: isWin ? 10 : 20 });
+    if (isWin) toast('已开始后台只读采集真实审批单（默认最多 10 张），期间请勿点击企业微信窗口', 7000);
     pollLiveFetch(res.job_id);
   } catch (e) {
     btn.disabled = false;
@@ -169,7 +204,7 @@ function pollLiveFetch(jobId) {
       liveFetchTimer = null;
       if (btn) { btn.disabled = false; btn.textContent = '开始抓取'; }
       if (stEl) {
-        stEl.textContent = st.ok ? `已抓取 ${st.count || 0} 张，AI 自动复核中` : (st.message || '未抓到单据');
+        stEl.textContent = st.ok ? (st.run_id ? `已抓取 ${st.count || 0} 张，AI 自动复核中` : (st.message || '最新单据已抓取，无需重复采集')) : (st.message || '未抓到单据');
         liveFetchClearTimer = setTimeout(() => { if (stEl) stEl.textContent = ''; }, 15000);
       }
       if (st.ok && st.run_id) {
@@ -177,6 +212,8 @@ function pollLiveFetch(jobId) {
         state.selectedApprovalId = '';
         await loadRunsSelect(st.run_id);
         await refreshAll();
+      } else if (st.ok) {
+        toast(st.message || '最新单据已抓取过，本次无新单据需要解析', 5200);
       } else {
         toast(st.message || '未抓到审批单', 5200);
       }
@@ -229,9 +266,9 @@ async function loadRunsSelect(preferred) {
   state.runs = data.runs || [];
   if (preferred) state.runId = preferred;
   const sel = document.getElementById('runSelect');
-  if (!state.runId && state.runs.length) state.runId = state.runs[0].run_id;
+  if (!state.runId || !state.runs.some(r => r.run_id === state.runId)) state.runId = state.runs.length ? state.runs[0].run_id : '';
   sel.innerHTML = state.runs.length
-    ? state.runs.map(r => `<option value="${esc(r.run_id)}" ${r.run_id === state.runId ? 'selected' : ''}>${r.source_adapter === 'wecom_mac_live' ? '真实采集' : (r.source_adapter === 'local_import' ? '材料导入' : '模拟批次')} · ${esc((r.started_at || '').replace('T', ' ').slice(5, 16))}</option>`).join('')
+    ? state.runs.map(r => `<option value="${esc(r.run_id)}" ${r.run_id === state.runId ? 'selected' : ''}>${(r.source_adapter === 'wecom_mac_live' || r.source_adapter === 'wecom_win_live') ? '真实采集' : (r.source_adapter === 'local_import' ? '材料导入' : '模拟批次')} · ${esc((r.started_at || '').replace('T', ' ').slice(5, 16))}</option>`).join('')
     : '<option value="">暂无批次</option>';
   const resumeBtn = document.getElementById('btnResumeRun');
   const currentRun = state.runs.find(r => r.run_id === state.runId);
@@ -253,7 +290,7 @@ function renderRunnerAndKpis(ov) {
   phaseEl.classList.toggle('running', !!r.running);
   document.getElementById('runnerAction').textContent = r.running
     ? `${r.action}${r.current_approval_id ? '（' + r.current_approval_id + '）' : ''}`
-    : ((ov.run && ov.run.error_message) || (ov.run && ov.run.source_adapter === 'wecom_mac_live' ? '真实企业微信只读采集批次 · 静态归档查看' : '批次已结束，可切换批次查看'));
+    : ((ov.run && ov.run.error_message) || (ov.run && (ov.run.source_adapter === 'wecom_mac_live' || ov.run.source_adapter === 'wecom_win_live') ? '真实企业微信只读采集批次 · 静态归档查看' : '批次已结束，可切换批次查看'));
   document.getElementById('runnerCounter').textContent = r.running ? `${r.processed || 0} / ${r.total || '?'}` : (ov.run && ov.run.ended_at ? `结束于 ${ov.run.ended_at.replace('T', ' ').slice(11, 19)}` : '');
   const pct = r.total ? Math.min(100, Math.round((r.processed || 0) / r.total * 100)) : (r.running ? 8 : (ov.run && ov.run.status === 'COMPLETED' ? 100 : 0));
   document.getElementById('progressBar').style.width = pct + '%';
@@ -469,6 +506,9 @@ function renderDetailBody() {
   else if (state.detailTab === 'form') body.innerHTML = renderFormTab(d);
   else if (state.detailTab === 'files') body.innerHTML = renderFilesTab(d);
   else if (state.detailTab === 'fields') body.innerHTML = renderFieldsTab(d);
+  body.querySelectorAll('.open-local-card-btn').forEach(b => {
+    b.onclick = (ev) => { ev.stopPropagation(); openLocalFile(b.dataset.path); };
+  });
 }
 
 function isArchiveMaterial(name) {
@@ -493,18 +533,43 @@ function fileIconSpec(name, type) {
 }
 
 function renderAttCardHtml(att) {
+  const isArchive = /\.(zip|rar|7z)$/i.test(att.source_name || '') || ['zip', 'rar', '7z'].includes(att.detected_type || '');
+  const ic = fileIconSpec(att.source_name, att.detected_type);
+  if (isArchive) {
+    // 压缩包本体：不显示“本机打开”，点击只展开/收起包内文件列表
+    const hasChildren = (state._attChildMap && state._attChildMap[att.id] || []).length > 0;
+    return `<div class="wc-file-card" style="cursor:${hasChildren ? 'pointer' : 'default'}" title="${hasChildren ? '点击展开/收起压缩包内文件' : '压缩包文件'}" onclick="toggleArchiveChildren('${esc(att.id)}')">
+      <div class="file-icon ${ic.cls}">${ic.txt}</div>
+      <div class="wc-file-name">${esc(att.source_name)}</div>
+      <div class="wc-file-size">${esc(fmtNativeSize(att.size))}</div>
+      ${hasChildren ? `<span class="archive-toggle-tip" id="arch-tip-${esc(att.id)}" style="font-size:12px;color:var(--primary)">收起内层文件 ▲</span>` : '<span style="font-size:12px;color:#8f959e">无解析子文件</span>'}
+    </div>`;
+  }
+  const doc = (state.detail && state.detail.documents || []).find(doc => {
+    const node = (state.detail.file_tree || []).find(n => n.id === doc.file_node_id);
+    return node && node.root_attachment_id === att.id;
+  });
   const idx = state.attPool.push({
     source_locator: att.source_name,
     excerpt: `文件大小 ${fmtNativeSize(att.size)} · 下载校验 ${att.download_status}${att.sha256 ? ' · SHA-256 ' + att.sha256.slice(0, 16) + '…' : ''}`,
     file_path: att.storage_path,
     bbox_json: '[]',
+    doc_text: doc ? doc.full_text || '' : '',
   }) - 1;
-  const ic = fileIconSpec(att.source_name, att.detected_type);
   return `<div class="wc-file-card" title="点击预览：${esc(att.source_name)}" onclick="previewAttachment(${idx})">
     <div class="file-icon ${ic.cls}">${ic.txt}</div>
     <div class="wc-file-name">${esc(att.source_name)}</div>
     <div class="wc-file-size">${esc(fmtNativeSize(att.size))}</div>
   </div>`;
+}
+
+function toggleArchiveChildren(attId) {
+  const box = document.getElementById('arch-children-' + attId);
+  const tip = document.getElementById('arch-tip-' + attId);
+  if (!box) return;
+  const open = box.style.display !== 'none';
+  box.style.display = open ? 'none' : '';
+  if (tip) tip.textContent = open ? '展开内层文件 ▼' : '收起内层文件 ▲';
 }
 
 function buildNativeFormModel(d) {
@@ -602,17 +667,34 @@ function renderNativeDetail(d) {
   const m = buildNativeFormModel(d);
   const rowsHtml = m.rows.map(r => `<div class="wc-frow"><div class="wc-flabel">${esc(r.label)}</div><div class="wc-fval"><div class="wc-fval-main">${esc(r.value)}</div>${r.sub ? `<div class="wc-fval-sub">${esc(r.sub)}</div>` : ''}</div></div>`).join('');
   const attLabel = d.approval.approval_type === '采购申请' ? '费用凭证' : '附件';
-  const bizHtml = m.bizAtts.length ? m.bizAtts.map(a => renderAttCardHtml(a)).join('') : '<div class="wc-none">无</div>';
-  const childNodes = (d.file_tree || []).filter(n => n.depth > 0 && !['zip', 'rar', '7z'].includes(n.format) && m.bizAtts.some(a => a.id === n.root_attachment_id));
-  const childHtml = childNodes.length ? `<div class="wc-child-box"><div class="wc-child-title">压缩包内文件（已解压解析 ${childNodes.length} 个）</div>${childNodes.slice(0, 40).map(n => {
-    const idx = state.attPool.push({ source_locator: n.relative_path, excerpt: '', file_path: n.storage_path, bbox_json: '[]' }) - 1;
-    const dispName = (n.relative_path.split('!/').pop() || n.relative_path).split('/').pop();
-    return `<div class="wc-child-row" title="${esc(n.relative_path)}"><span>${esc(dispName)}</span><button class="link-btn" onclick="previewAttachment(${idx})">查看</button></div>`;
-  }).join('')}</div>` : '';
+  state._attChildMap = {};
+  (d.file_tree || []).forEach(n => {
+    if (n.depth > 0 && !['zip', 'rar', '7z'].includes(n.format)) {
+      (state._attChildMap[n.root_attachment_id] = state._attChildMap[n.root_attachment_id] || []).push(n);
+    }
+  });
+  const bizHtml = m.bizAtts.length ? m.bizAtts.map(a => {
+    const card = renderAttCardHtml(a);
+    const kids = state._attChildMap[a.id] || [];
+    const isArchive = /\.(zip|rar|7z)$/i.test(a.source_name || '') || ['zip', 'rar', '7z'].includes(a.detected_type || '');
+    if (!isArchive || !kids.length) return card;
+    const kidsHtml = kids.map(n => {
+      const idx = state.attPool.push({
+        source_locator: n.relative_path,
+        excerpt: '',
+        file_path: n.storage_path,
+        bbox_json: '[]',
+        doc_text: (d.documents || []).find(doc => doc.file_node_id === n.id)?.full_text || '',
+      }) - 1;
+      const dispName = (n.relative_path.split('!/').pop() || n.relative_path).split('/').pop();
+      return `<div class="wc-child-row child-preview-row" style="cursor:pointer;padding:6px 10px;border-radius:5px;justify-content:flex-start" title="点击预览：${esc(n.relative_path)}" onclick="previewAttachment(${idx})"><span>${esc(dispName)}</span></div>`;
+    }).join('');
+    return `${card}<div class="wc-child-box" id="arch-children-${esc(a.id)}" style="margin:4px 0 10px 12px">${kidsHtml}</div>`;
+  }).join('') : '<div class="wc-none">无</div>';
 
   return `<div class="wc-form-card">
       ${rowsHtml}
-      <div class="wc-frow wc-frow-att"><div class="wc-flabel">${attLabel}</div><div class="wc-fval">${bizHtml}${childHtml}</div></div>
+      <div class="wc-frow wc-frow-att"><div class="wc-flabel">${attLabel}</div><div class="wc-fval">${bizHtml}</div></div>
     </div>
     <div id="aiInlineSlot">${renderAiInlineBlock()}</div>
     <div class="wc-section-title flow-title">审批流程</div>
@@ -974,6 +1056,47 @@ function previewFile(path) {
   window.open('/api/file?path=' + encodeURIComponent(path), '_blank');
 }
 
+async function loadExcelTablePreview(path) {
+  const slot = document.getElementById('excelTablePreviewSlot');
+  if (!slot) return;
+  try {
+    const d = await api('/api/file/excel-html?path=' + encodeURIComponent(path));
+    const sheets = d.sheets || [];
+    if (!sheets.length) {
+      slot.innerHTML = '<div class="muted small">该工作簿内暂无数据。</div>';
+      return;
+    }
+    slot.innerHTML = sheets.map((sh, idx) => `
+      <div class="excel-sheet-block" style="${idx > 0 ? 'margin-top:18px' : ''}">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+          <b style="font-size:13px;color:#1d2738">工作表：${esc(sh.title)}</b>
+          <span class="muted small">（共 ${sh.row_count} 行 × ${sh.col_count} 列${sh.truncated ? '，仅预览前部分' : ''}）</span>
+        </div>
+        <div style="max-height:460px;overflow:auto;border:1px solid #d5dce8;border-radius:8px">
+          <table style="border-collapse:collapse;font-size:12.5px;min-width:100%;background:#fff">
+            <thead><tr style="background:#f1f5f9;position:sticky;top:0;z-index:2">
+              ${(sh.headers || []).map(h => `<th style="border:1px solid #d5dce8;padding:6px 10px;font-weight:500;color:#64748b;text-align:center;min-width:60px">${esc(h)}</th>`).join('')}
+            </tr></thead>
+            <tbody>
+              ${(sh.rows || []).map((row, ri) => `<tr>${row.map((cell, ci) => cell.covered ? '' : `<td colspan="${cell.colspan || 1}" rowspan="${cell.rowspan || 1}" style="border:1px solid #e4e8f0;padding:6px 10px;color:#1e293b;${ri === 0 || (cell.rowspan || 1) > 1 || (cell.colspan || 1) > 2 ? 'font-weight:600;background:#fafbfc;' : ''}vertical-align:middle">${esc(cell.v)}</td>`).join('')}</tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`).join('');
+  } catch (e) {
+    slot.innerHTML = '<div style="color:var(--danger)" class="small">表格预览加载失败：' + esc(e.message) + '</div>';
+  }
+}
+
+async function openLocalFile(path) {
+  if (!path) return;
+  try {
+    await api('/api/file/open-local?path=' + encodeURIComponent(path));
+  } catch (e) {
+    toast('本机打开失败：' + e.message, 4500);
+  }
+}
+
 function previewAttachment(idx) {
   const ev = state.attPool[idx];
   if (ev) renderEvidenceIntoModal(ev);
@@ -986,11 +1109,13 @@ function openEvidence(idx) {
 
 function renderEvidenceIntoModal(ev) {
   const box = document.getElementById('evidenceModalBody');
-  document.querySelector('#evidenceModal .modal-head h3').textContent = '原文件预览';
   const fp = ev.file_path || '';
-  const isImg = /\.(png|jpe?g|tiff?)$/i.test(fp);
+  const dispTitle = (ev.source_locator || fp).split('!/').pop().split(/[\\/]/).pop();
+  document.querySelector('#evidenceModal .modal-head h3').textContent = dispTitle || '文件预览';
+  const isImg = /\.(png|jpe?g|gif|webp|bmp)$/i.test(fp);
   const isPdf = /\.pdf$/i.test(fp);
-  let viewer = '<div class="muted">暂无可视化预览，可点击下方按钮在新窗口打开。</div>';
+  const isOffice = /\.(xlsx?|docx?|pptx?|csv)$/i.test(fp);
+  let viewer = '';
   if (isImg) {
     let bbox = [];
     try { bbox = JSON.parse(ev.bbox_json || '[]'); } catch (e) {}
@@ -998,12 +1123,46 @@ function renderEvidenceIntoModal(ev) {
       ? `<div class="bbox-overlay" style="left:${bbox[0] / ev.image_width * 100}%;top:${bbox[1] / ev.image_height * 100}%;width:${(bbox[2] - bbox[0]) / ev.image_width * 100}%;height:${(bbox[3] - bbox[1]) / ev.image_height * 100}%"></div>` : '';
     viewer = `<div class="img-stage"><img src="/api/file?path=${encodeURIComponent(fp)}" alt="证据图像"/>${overlay}</div>`;
   } else if (isPdf) {
-    viewer = `<iframe class="pdf-frame" src="/api/file?path=${encodeURIComponent(fp)}#toolbar=0"></iframe>`;
+    viewer = `<iframe class="pdf-frame" src="/api/file?path=${encodeURIComponent(fp)}"></iframe>`;
+  } else if (isOffice) {
+    const txt = (ev.doc_text || '').trim();
+    viewer = txt
+      ? `<div class="small muted" style="margin-top:10px">以下为系统已从该文件提取的正文/表格内容（如需查看原排版，可点下方「用本机默认程序打开」）：</div>
+         <pre style="max-height:420px;overflow:auto;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:14px;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13px;color:#1e293b">${esc(txt)}</pre>`
+      : `<div style="padding:26px;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;text-align:center;margin:10px 0">
+          <div style="font-size:15px;font-weight:600;margin-bottom:8px">Office / 表格文件已下载到本地</div>
+      <div class="muted small">点击下方「用本机程序打开」可直接调用本机 Excel / WPS / Word 查看原件。</div>
+    </div>`;
+    const excelBox = `<div id="excelTablePreviewSlot" style="margin:10px 0"><div class="muted small">正在读取 Excel 表格结构…</div></div>`;
+    box.innerHTML = `
+      <div class="ev-modal-file" style="font-size:13px;color:#334155">${esc(ev.source_locator || fp)}</div>
+      ${excelBox}
+      <div class="ev-modal-foot" style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
+        <button class="btn btn-primary btn-sm open-local-btn" data-path="${esc(fp)}">用本机默认程序打开</button>
+        <button class="btn btn-outline btn-sm open-new-tab-btn" data-path="${esc(fp)}">浏览器新窗口打开</button>
+        <a class="btn btn-outline btn-sm" href="/api/file?path=${encodeURIComponent(fp)}&download=1">下载文件</a>
+      </div>`;
+    box.querySelectorAll('.open-local-btn').forEach(b => { b.onclick = () => openLocalFile(b.dataset.path); });
+    box.querySelectorAll('.open-new-tab-btn').forEach(b => { b.onclick = () => previewFile(b.dataset.path); });
+    document.getElementById('evidenceModal').style.display = 'flex';
+    loadExcelTablePreview(fp);
+    return;
+  } else {
+    viewer = `<div style="padding:26px;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;text-align:center;margin:10px 0">
+      <div style="font-size:15px;font-weight:600;margin-bottom:8px">文件已下载到本地</div>
+      <div class="muted small">点击下方按钮可用本机默认程序打开，或下载到指定位置。</div>
+    </div>`;
   }
   box.innerHTML = `
-    <div class="ev-modal-file">${esc(ev.source_locator || '')}</div>
+    <div class="ev-modal-file" style="font-size:13px;color:#334155">${esc(ev.source_locator || fp)}</div>
     ${viewer}
-    <div class="ev-modal-foot">${fp ? `<button class="btn btn-outline btn-sm" onclick="previewFile('${esc(fp)}')">新窗口打开</button>` : ''}</div>`;
+    <div class="ev-modal-foot" style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
+      ${fp ? `<button class="btn btn-primary btn-sm open-local-btn" data-path="${esc(fp)}">用本机默认程序打开</button>
+      <button class="btn btn-outline btn-sm open-new-tab-btn" data-path="${esc(fp)}">浏览器新窗口打开</button>
+      <a class="btn btn-outline btn-sm" href="/api/file?path=${encodeURIComponent(fp)}&download=1">下载文件</a>` : ''}
+    </div>`;
+  box.querySelectorAll('.open-local-btn').forEach(b => { b.onclick = () => openLocalFile(b.dataset.path); });
+  box.querySelectorAll('.open-new-tab-btn').forEach(b => { b.onclick = () => previewFile(b.dataset.path); });
   document.getElementById('evidenceModal').style.display = 'flex';
 }
 
@@ -1117,7 +1276,7 @@ function renderRunsTable() {
     const note = r.error_message || (s.mismatch_or_missing_findings !== undefined ? `异常/缺失 ${s.mismatch_or_missing_findings} · 待复核 ${s.review_findings}` : '执行中');
     return `<tr>
       <td class="mono">${esc(r.run_id)}</td>
-      <td>${r.source_adapter === 'local_import' ? '本地材料导入' : '模拟企业微信'}</td>
+      <td>${r.source_adapter === 'local_import' ? '本地材料导入' : ((r.source_adapter === 'wecom_win_live' || r.source_adapter === 'wecom_mac_live') ? '真实企业微信' : '模拟企业微信')}</td>
       <td><span class="badge ${r.status === 'COMPLETED' ? 'badge-ok' : (r.status === 'PARTIAL' ? 'badge-warn' : 'badge-info')}">${ST_LABEL(r.status)}</span></td>
       <td class="small">${esc((r.started_at || '').replace('T', ' ').slice(0, 19))}</td>
       <td class="small">${esc((r.ended_at || '').replace('T', ' ').slice(0, 19)) || '-'}</td>
@@ -1136,6 +1295,158 @@ async function viewRun(runId) {
   switchPage('workbench');
   await refreshAll();
 }
+
+// ---------------- 数据清理（先预览后删除） ----------------
+let cleanupState = { items: [], runs: [], selected: new Set(), previewDone: false };
+
+const SRC_SHORT_LABEL = (s) => {
+  if (s === 'wecom_win_live' || s === 'wecom_mac_live') return '真实企业微信';
+  if (s === 'local_import') return '材料导入';
+  if (s === 'mock_wecom') return '模拟单';
+  return s || '-';
+};
+
+async function openCleanupModal() {
+  document.getElementById('cleanupModal').style.display = 'flex';
+  document.getElementById('cleanupPreviewBox').textContent = '正在加载本地审批数据…';
+  document.getElementById('btnCleanupExec').disabled = true;
+  cleanupState.selected.clear();
+  cleanupState.previewDone = false;
+  try {
+    const d = await api('/api/cleanup/overview');
+    cleanupState.items = d.approvals || [];
+    cleanupState.runs = d.runs || [];
+    const ds = d.dir_sizes || {};
+    const dirLabels = { raw: '归档原件', extracted: '解析产物', quarantine: '隔离文件', ai_reviews: 'AI复核缓存', reports: 'Excel报告', screenshots: '截图', mac_bridge: '抓取留档' };
+    document.getElementById('cleanupDiskSummary').innerHTML =
+      `本地共 ${cleanupState.items.length} 张审批记录。主要目录占用：` +
+      Object.keys(dirLabels).map(k => `${dirLabels[k]} ${fmtSize(ds[k] || 0)}`).join(' · ') +
+      `（数据库文件 ${fmtSize(d.db_file_size || 0)}）`;
+    renderCleanupList();
+    updateCleanupPreviewBox('勾选后点击「预览将清理的内容」，确认无误后再执行删除。');
+  } catch (e) {
+    updateCleanupPreviewBox('加载失败：' + e.message, true);
+  }
+}
+
+function closeCleanupModal() {
+  document.getElementById('cleanupModal').style.display = 'none';
+}
+
+function updateCleanupPreviewBox(html, isErr) {
+  const box = document.getElementById('cleanupPreviewBox');
+  box.innerHTML = html;
+  box.style.color = isErr ? 'var(--danger)' : (cleanupState.previewDone ? 'var(--text)' : 'var(--muted)');
+}
+
+function getFilteredCleanupItems() {
+  const kw = (document.getElementById('cleanupSearch').value || '').trim().toLowerCase();
+  const src = document.getElementById('cleanupSourceFilter').value;
+  return cleanupState.items.filter(a => {
+    if (src && a.source_app !== src) return false;
+    if (kw && !(a.external_approval_id || '').toLowerCase().includes(kw) && !(a.applicant || '').toLowerCase().includes(kw)) return false;
+    return true;
+  });
+}
+
+function renderCleanupList() {
+  const tbody = document.getElementById('cleanupTableBody');
+  const list = getFilteredCleanupItems();
+  tbody.innerHTML = list.map(a => `
+    <tr>
+      <td><input type="checkbox" ${cleanupState.selected.has(a.id) ? 'checked' : ''} onchange="toggleCleanupItem('${esc(a.id)}', this.checked)" /></td>
+      <td class="mono small">${esc(a.external_approval_id)}</td>
+      <td class="small">${esc(a.approval_type || '')} · ${esc(a.applicant || '')}</td>
+      <td><span class="badge ${a.source_app === 'mock_wecom' ? 'badge-gray' : 'badge-info'}">${SRC_SHORT_LABEL(a.source_app)}</span></td>
+      <td class="small">${a.result_count} 条${a.issue_count ? ` <span style="color:var(--danger)">(${a.issue_count}异常/待复核)</span>` : ' <span style="color:var(--ok)">(通过)</span>'}</td>
+      <td class="small muted">${esc((a.updated_at || a.created_at || '').replace('T', ' ').slice(0, 19))}</td>
+    </tr>`).join('') || '<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">没有匹配的审批记录</td></tr>';
+}
+
+function invalidateCleanupPreview() {
+  cleanupState.previewDone = false;
+  document.getElementById('btnCleanupExec').disabled = true;
+}
+
+function toggleCleanupItem(id, checked) {
+  if (checked) cleanupState.selected.add(id); else cleanupState.selected.delete(id);
+  invalidateCleanupPreview();
+  updateCleanupPreviewBox(`已勾选 ${cleanupState.selected.size} 张单据，点击「预览将清理的内容」查看具体删除明细。`);
+}
+
+function cleanupSelectVisible(on) {
+  getFilteredCleanupItems().forEach(a => { if (on) cleanupState.selected.add(a.id); else cleanupState.selected.delete(a.id); });
+  renderCleanupList();
+  invalidateCleanupPreview();
+  updateCleanupPreviewBox(`已勾选 ${cleanupState.selected.size} 张单据，点击「预览将清理的内容」。`);
+}
+
+function clearCleanupSelection() {
+  cleanupState.selected.clear();
+  renderCleanupList();
+  invalidateCleanupPreview();
+  updateCleanupPreviewBox('已清空勾选。');
+}
+
+function cleanupSelectMock() {
+  cleanupState.items.filter(a => a.source_app === 'mock_wecom').forEach(a => cleanupState.selected.add(a.id));
+  renderCleanupList();
+  invalidateCleanupPreview();
+  updateCleanupPreviewBox(`已选中全部模拟单据（${cleanupState.selected.size} 张），点击「预览将清理的内容」。`);
+}
+
+async function previewCleanupSelection() {
+  if (!cleanupState.selected.size) { toast('请先勾选要清理的审批单', 3000); return; }
+  document.getElementById('btnCleanupPreview').disabled = true;
+  try {
+    const p = await postJson('/api/cleanup/preview', { approval_ids: Array.from(cleanupState.selected) });
+    cleanupState.previewDone = true;
+    const c = p.counts || {};
+    const fs = p.fs || {};
+    const cats = Object.entries(fs.category_bytes || {})
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `<span style="display:inline-block;background:#f1f5f9;border-radius:5px;padding:2px 7px;margin:2px 4px 2px 0">${esc(k)} ${fmtSize(v)}</span>`).join('');
+    const extSample = (p.approvals || []).slice(0, 8).map(a => esc(a.external_approval_id)).join('、') + (c.approvals > 8 ? ` 等 ${c.approvals} 张` : '');
+    const samplePaths = (fs.samples || []).slice(0, 8).map(s => `<div class="mono" style="font-size:11px;color:#475569">${s.is_dir ? '📁' : '📄'} data/${esc(s.path)}（${esc(s.category)}）</div>`).join('');
+    updateCleanupPreviewBox(`
+      <b style="color:var(--danger)">即将删除以下内容（请核对）：</b><br/>
+      1. <b>${c.approvals} 张审批单</b>：${extSample}<br/>
+      2. 审核结论 <b>${c.audit_results}</b> 条、证据定位 ${c.audit_evidence} 条、人工复核记录 ${c.review_history} 条、关联步骤记录 ${c.task_steps} 条${c.task_runs ? `、空批次记录 ${c.task_runs} 个` : ''}。<br/>
+      3. 本地文件：共 <b>${fs.top_entries}</b> 个目录/文件项，预计释放 <b>${fmtSize(fs.total_bytes || 0)}</b> 磁盘空间：<br/>
+      <div style="margin:4px 0">${cats || '<span class="muted">无关联磁盘文件</span>'}</div>
+      <div style="max-height:110px;overflow-y:auto;background:#fafbfc;border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin-top:4px">${samplePaths}</div>
+      <div style="margin-top:4px;color:var(--muted)">不会删除数据库文件本身，也不会触碰企业微信客户端缓存。</div>
+    `);
+    document.getElementById('btnCleanupExec').disabled = false;
+  } catch (e) {
+    updateCleanupPreviewBox('预览失败：' + e.message, true);
+  } finally {
+    document.getElementById('btnCleanupPreview').disabled = false;
+  }
+}
+
+async function executeCleanupSelection() {
+  if (!cleanupState.previewDone || !cleanupState.selected.size) return;
+  if (!confirm(`确认删除已勾选的 ${cleanupState.selected.size} 张审批单及其审核结果和本地文件吗？此操作不可恢复（不影响企业微信原始单据）。`)) return;
+  const btn = document.getElementById('btnCleanupExec');
+  btn.disabled = true;
+  try {
+    const res = await postJson('/api/cleanup/execute', { approval_ids: Array.from(cleanupState.selected) });
+    toast(res.message || '清理完成', 6000);
+    cleanupState.selected.clear();
+    cleanupState.previewDone = false;
+    await openCleanupModal();
+    updateCleanupPreviewBox('✅ ' + esc(res.message || '清理完成'), false);
+    // 刷新当前批次与列表，避免选中已删除的单据或空批次
+    state.selectedApprovalId = '';
+    await loadRunsSelect();
+    await refreshAll();
+    document.getElementById('cleanupModal').style.display = 'flex';
+  } catch (e) {
+    toast('清理失败：' + e.message, 5000);
+    btn.disabled = false;
+  }
+}
 async function resumeRunById(runId) {
   state.runId = runId;
   await resumeSelectedRun();
@@ -1148,7 +1459,7 @@ function renderDoctor(doc) {
     row('Tesseract OCR 引擎', doc.tesseract_ok, '本机离线执行') +
     row('中文语言包 chi_sim', doc.chi_sim_ok, '项目 vendor/tessdata 内') +
     row('扫描 PDF 渲染器 pdftoppm', doc.pdftoppm_ok, '本机 Poppler') +
-    row('Mac 企业微信客户端', null, doc.wecom_pc_installed ? '已安装' : '未安装（符合 Mac 模拟验证定位）') +
+    row(`${doc.platform || 'Mac'} 企业微信客户端`, null, doc.wecom_pc_installed ? '已安装' : '未安装或未检测到') +
     `<div class="doctor-row"><span>本地数据目录</span><span class="mono small">${esc(doc.data_dir)}</span></div>`;
 }
 
@@ -1160,6 +1471,13 @@ async function refreshMacStatus() {
     const st = await api('/api/mac-wecom/status');
     state.macStatus = st;
     const b = (ok, textOk, textNo) => `<span class="badge ${ok ? 'badge-ok' : 'badge-warn'}">${ok ? textOk : textNo}</span>`;
+    if (st.platform === 'Windows') {
+      box.innerHTML = [
+        b(st.installed, st.version ? `已安装 v${esc(st.version)}` : '已安装客户端', '未检测到客户端'),
+        b(st.running, `运行中 PID ${st.pids.join(',')}（窗口 ${st.windows.length} 个）`, '客户端未运行'),
+      ].join('') + `<span class="badge badge-ok">支持后台只读抓取 + 窗口截图 OCR</span><span class="muted small" style="align-self:center">后台只读采集不抢前台、不动剪贴板；遇到安全验证窗口会自动停止，全程只读不审批。</span>`;
+      return;
+    }
     box.innerHTML = [
       b(st.installed, `已安装 v${esc(st.version)}`, '未安装客户端'),
       b(st.running, `运行中 PID ${st.pids.join(',')}（窗口 ${st.windows.length} 个）`, '客户端未运行'),

@@ -17,6 +17,7 @@
       <button class="nav-tab" data-page="sim" style="display:none" onclick="switchPage('sim')">模拟演示</button>
       <button class="nav-tab" data-page="import" style="display:none" onclick="switchPage('import')">导入材料</button>
       <button class="nav-tab" data-page="runs" onclick="switchPage('runs')">运行记录</button>
+      <button class="nav-tab" data-page="cleanup" onclick="openCleanupModal()">数据清理</button>
     </nav>
   </header>
 
@@ -71,7 +72,7 @@
       <div class="sim-intro">
         <div>
           <h2>模拟企业微信客户端 · 审批列表与详情</h2>
-          <p>用于在 Mac 上演示「用户已登录会话中的只读审批界面」。上方平台适配器通过统一 Adapter 接口分页、打开详情、校验审批编号并下载附件。</p>
+          <p>用于在本机演示「用户已登录会话中的只读审批界面」。上方平台适配器通过统一 Adapter 接口分页、打开详情、校验审批编号并下载附件。</p>
         </div>
         <span class="pill pill-safe">数据源：12 条合成审批 · 非真实企业微信</span>
       </div>
@@ -120,8 +121,8 @@
       <div class="card mac-bridge-card">
         <div class="mac-bridge-head">
           <div>
-            <h2 style="margin-bottom:4px">连接本机真实企业微信（Mac 只读桥接）</h2>
-            <div class="muted small">不绕过登录、不注入进程、不读取接口令牌；只用 macOS 官方窗口/截图/OCR 与辅助功能接口，权限完全由你在系统设置中授予。</div>
+            <h2 id="bridgeCardTitle" style="margin-bottom:4px">连接本机真实企业微信（Mac 只读桥接）</h2>
+            <div id="bridgeCardDesc" class="muted small">不绕过登录、不注入进程、不读取接口令牌；只用 macOS 官方窗口/截图/OCR 与辅助功能接口，权限完全由你在系统设置中授予。</div>
           </div>
           <button class="btn btn-sm btn-outline" onclick="refreshMacStatus()">刷新权限状态</button>
         </div>
@@ -131,19 +132,19 @@
           <label class="btn btn-primary" style="margin:0">🖼 上传审批单截图识别（免权限）
             <input type="file" accept="image/png,image/jpeg" style="display:none" onchange="uploadFormShotOcr(this)" />
           </label>
-          <button class="btn btn-outline" onclick="macPermission('ax_prompt')">触发辅助功能授权</button>
-          <button class="btn btn-outline" onclick="macPermission('screen_prompt')">请求屏幕录制权限</button>
-          <button class="btn btn-outline" onclick="macPermission('settings_ax')">打开辅助功能设置</button>
-          <button class="btn btn-outline" onclick="dumpAxTree()">导出真实控件树 JSON</button>
+          <button class="btn btn-outline mac-only-action" onclick="macPermission('ax_prompt')">触发辅助功能授权</button>
+          <button class="btn btn-outline mac-only-action" onclick="macPermission('screen_prompt')">请求屏幕录制权限</button>
+          <button class="btn btn-outline mac-only-action" onclick="macPermission('settings_ax')">打开辅助功能设置</button>
+          <button class="btn btn-outline mac-only-action" onclick="dumpAxTree()">导出真实控件树 JSON</button>
         </div>
-        <div class="muted small" style="margin-top:9px">Mac 使用提示：用系统自带 <b>Cmd + Shift + 4</b> 框选企业微信「审批详情」区域截图（保存到桌面），再点上方「上传审批单截图识别」，即可免权限把真实审批表单 OCR 回填到下方表单，连同发票附件一起核验。截图时请尽量包含清晰标签和金额数字。</div>
+        <div id="bridgeTip" class="muted small" style="margin-top:9px">Mac 使用提示：用系统自带 <b>Cmd + Shift + 4</b> 框选企业微信「审批详情」区域截图（保存到桌面），再点上方「上传审批单截图识别」，即可免权限把真实审批表单 OCR 回填到下方表单，连同发票附件一起核验。截图时请尽量包含清晰标签和金额数字。</div>
         <div id="formShotPreview" class="ocr-preview" style="display:none"></div>
       </div>
 
       <div class="import-layout" style="margin-top:16px">
         <div class="card import-card">
           <h2>导入真实审批材料（本机文件 / 手动导出的票据）</h2>
-          <p class="muted">适用于你现在在 Mac 上测试真实票据：从企业微信手动导出审批单 PDF、发票图片或压缩包后，在这里填入表单金额，平台会走同一套下载校验、解压、OCR、规则和报告流水线。</p>
+          <p class="muted">适用于在本机测试真实票据：从企业微信手动导出审批单 PDF、发票图片或压缩包后，在这里填入表单金额，平台会走同一套下载校验、解压、OCR、规则和报告流水线。</p>
           <form id="importForm" onsubmit="submitLocalImport(event)">
             <div class="form-grid">
               <label>审批类型
@@ -182,7 +183,7 @@
               <div id="impFileList" class="muted small"></div>
             </div>
             <div class="divider-text">或</div>
-            <label class="block-label">方式二：直接填写 Mac 上的文件夹绝对路径
+            <label class="block-label">方式二：直接填写本机上的文件夹绝对路径
               <input id="impFolder" class="input" placeholder="/Users/kyw/Documents/某次报销材料（文件夹内所有文件都会纳入核验）" />
             </label>
 
@@ -216,7 +217,10 @@
         <div class="card">
           <div class="card-title-row">
             <h2>批次运行记录</h2>
-            <button class="btn btn-outline btn-sm" onclick="loadRuns()">刷新</button>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-outline btn-sm" onclick="loadRuns()">刷新</button>
+              <button class="btn btn-sm btn-outline" style="color:var(--danger);border-color:#f5c2be" onclick="openCleanupModal()">清理数据…</button>
+            </div>
           </div>
           <table class="table">
             <thead><tr><th>批次编号</th><th>来源</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>说明</th><th>操作</th></tr></thead>
@@ -226,14 +230,14 @@
 
         <div class="grid-2">
           <div class="card">
-            <h3>Mac 运行环境自检</h3>
+            <h3 id="doctorTitle">Mac 运行环境自检</h3>
             <div id="doctorInfo" class="doctor-list">加载中…</div>
           </div>
           <div class="card">
             <h3>架构边界与下一步</h3>
             <div class="muted boundary-text">
-              <p><b>Mac 端真实企业微信如何接入？</b></p>
-              <p>当前已通过 macOS 辅助功能控件树（AX 原文）+ 详情窗口「导出 PDF」干净文本层 + 附件行原生「下载」按钮读取真实企业微信审批单（只读，不点击同意/驳回）。因 Mac 控件树与 Windows UIA 存在差异，正式大规模 RPA 驱动仍以说明书 V2.0 的 Windows 11 实机控件树验收为准。</p>
+              <p><b id="boundaryTitle">Mac 端真实企业微信如何接入？</b></p>
+              <p id="boundaryDesc">当前已通过 macOS 辅助功能控件树（AX 原文）+ 详情窗口「导出 PDF」干净文本层 + 附件行原生「下载」按钮读取真实企业微信审批单（只读，不点击同意/驳回）。因 Mac 控件树与 Windows UIA 存在差异，正式大规模 RPA 驱动仍以说明书 V2.0 的 Windows 11 实机控件树验收为准。</p>
               <p><b>本次 MVP 已经实现的架构资产（可直接复用到 Windows）：</b></p>
               <p>DesktopDriver 与 ApprovalApplicationAdapter 双层接口、ApprovalSnapshot 等领域契约、SQLite WAL 两级状态机与检查点、下载哈希原子归档、安全 ZIP 递归、Document IR、6 类版本化规则、人工复核闭环与 Excel 报告。</p>
             </div>
@@ -257,6 +261,56 @@
       </div>
     </section>
   </main>
+
+  <!-- 数据清理弹窗 -->
+  <div id="cleanupModal" class="modal-mask" style="display:none" onclick="if(event.target===this)closeCleanupModal()">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <h3>清理审批单与审核结果</h3>
+        <button class="modal-close" onclick="closeCleanupModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="callout callout-warn" style="margin-bottom:12px">
+          <b>清理前先看这里：</b>删除的是本系统本地保存的审批记录、审核结论、人工复核记录和对应的归档文件。
+          <b>不会影响企业微信客户端里的原始单据</b>；清理后如果再次抓取到同一张单，会作为新单据重新解析入库。
+        </div>
+        <div id="cleanupDiskSummary" class="small muted" style="margin-bottom:10px"></div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+          <input id="cleanupSearch" class="input" style="width:200px;padding:6px 10px" placeholder="搜索编号 / 申请人" oninput="renderCleanupList()" />
+          <select id="cleanupSourceFilter" class="input" style="width:150px;padding:6px 10px" onchange="renderCleanupList()">
+            <option value="">全部来源</option>
+            <option value="wecom_win_live">真实企业微信</option>
+            <option value="wecom_mac_live">Mac 企业微信</option>
+            <option value="mock_wecom">模拟企业微信</option>
+            <option value="local_import">本地材料导入</option>
+          </select>
+          <button class="btn btn-sm btn-outline" onclick="cleanupSelectVisible(true)">勾选当前显示</button>
+          <button class="btn btn-sm btn-outline" onclick="clearCleanupSelection()">清空勾选</button>
+          <button class="btn btn-sm btn-outline" onclick="cleanupSelectMock()">选中全部模拟单</button>
+        </div>
+
+        <div style="max-height:300px;overflow-y:auto;border:1px solid var(--border);border-radius:8px">
+          <table class="table" style="margin:0">
+            <thead style="position:sticky;top:0;background:#f8fafc">
+              <tr><th style="width:34px"></th><th>审批编号</th><th>类型/申请人</th><th>来源</th><th>审核结论</th><th>更新时间</th></tr>
+            </thead>
+            <tbody id="cleanupTableBody"></tbody>
+          </table>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;flex-wrap:wrap">
+          <div id="cleanupPreviewBox" class="small" style="flex:1;color:var(--muted)">
+            勾选后点击「预览将清理的内容」，确认无误后再执行删除。
+          </div>
+          <div style="display:flex;gap:8px">
+            <button id="btnCleanupPreview" class="btn btn-outline" onclick="previewCleanupSelection()">预览将清理的内容</button>
+            <button id="btnCleanupExec" class="btn btn-primary" style="background:var(--danger)" disabled onclick="executeCleanupSelection()">确认删除</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- 模拟详情弹窗 -->
   <div id="simDetailModal" class="modal-mask" style="display:none" onclick="if(event.target===this)this.style.display='none'">

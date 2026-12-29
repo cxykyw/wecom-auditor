@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import locale
 import os
 import shutil
 import stat
@@ -62,7 +63,7 @@ def expand_zip_safely(
                 continue
 
             target = (dest_root / Path(*pp.parts)).resolve()
-            if not str(target).startswith(str(dest_root) + "/") and target != dest_root:
+            if target != dest_root and not target.is_relative_to(dest_root):
                 raise ZipSecurityError("ZIP_SLIP_REJECTED", f"解压目标越界: {info.filename}")
 
             max_bytes = int(max_single_mb * 1024 * 1024)
@@ -118,6 +119,18 @@ def filter_rar_members(names: list[str]) -> list[str]:
     return out
 
 
+def _decode_rar_listing(raw: bytes) -> str:
+    """Windows bsdtar 对 RAR 成员名常按系统 ANSI/GBK 输出，先 UTF-8 严格解码再回退系统编码/GBK。"""
+    for enc in ("utf-8", locale.getpreferredencoding(False), "gbk"):
+        if not enc:
+            continue
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def expand_rar_safely(
     rar_path: str | Path,
     dest_dir: str | Path,
@@ -150,7 +163,7 @@ def expand_rar_safely(
         raise ZipSecurityError("RAR_CORRUPT", "RAR 文件损坏、格式不受支持或目录已加密")
 
     try:
-        members = filter_rar_members(lr.stdout.decode("utf-8", errors="replace").splitlines())
+        members = filter_rar_members(_decode_rar_listing(lr.stdout).splitlines())
     except ZipSecurityError:
         raise
 
@@ -174,7 +187,7 @@ def expand_rar_safely(
             if raw_target.is_symlink():
                 raise ZipSecurityError("ZIP_SYMLINK_REJECTED", f"拒绝符号链接成员: {rel}")
             target = raw_target.resolve()
-            if not str(target).startswith(str(raw_root) + "/") or not target.is_file():
+            if not target.is_relative_to(raw_root) or not target.is_file():
                 continue
             size = target.stat().st_size
             if size > max_bytes:

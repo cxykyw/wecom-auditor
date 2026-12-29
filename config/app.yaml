@@ -29,8 +29,8 @@ ingestion:
 
 ocr:
   provider: tesseract_local
-  tesseract_bin: /opt/homebrew/bin/tesseract
-  pdftoppm_bin: /opt/homebrew/bin/pdftoppm
+  tesseract_bin: tesseract
+  pdftoppm_bin: pdftoppm
   tessdata_dir: ./vendor/tessdata
   languages: chi_sim+eng
   low_confidence_threshold: 0.72
