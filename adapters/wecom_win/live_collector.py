@@ -874,7 +874,35 @@ def _wheel_step_at_neutral(dh: int, delta_units: int):
     _wheel(delta_units)
 
 
-def _find_detail_next_btn_offset(dh: int) -> tuple[int, int]:
+def _ui_cache_path() -> Path:
+    return Path.cwd() / "data" / "ui_click_cache.json"
+
+
+def _load_ui_cache() -> dict:
+    try:
+        p = _ui_cache_path()
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _save_ui_cache_entry(key: str, rx: float, ry: float):
+    """持久化记录点击目标相对窗口左上角的比例坐标（窗口移动、改大小或 DPI 缩放均自适应）。"""
+    try:
+        p = _ui_cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        cache = _load_ui_cache()
+        cache[key] = {"rx": round(float(rx), 4), "ry": round(float(ry), 4), "updated_at": time.time()}
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _find_detail_next_btn_offset(dh: int, force_scan: bool = False) -> tuple[int, int]:
     """动态定位详情底部「>」翻下一页按钮相对窗口左上角的偏移（不写死像素，兼容任意窗口尺寸/DPI）。
 
     底部工具栏位于详情窗口最底部约 4.5%~5% 高度处，「<」「>」位于工具栏左侧约 13%~20% 宽度处。
@@ -884,6 +912,11 @@ def _find_detail_next_btn_offset(dh: int) -> tuple[int, int]:
 
     l, t, r, b = win32gui.GetWindowRect(dh)
     w, h = max(320, r - l), max(240, b - t)
+    # 优先使用已记录的相对比例坐标，避免每次翻页都做像素扫描
+    if not force_scan:
+        cached = _load_ui_cache().get("detail_next_btn")
+        if cached and isinstance(cached.get("rx"), (int, float)) and isinstance(cached.get("ry"), (int, float)):
+            return int(round(w * cached["rx"])), int(round(h * cached["ry"]))
     try:
         im = _print_window(dh).convert("L")
         # 底部工具栏中心线附近扫描 x ∈ [w*0.04, w*0.30] 的图标像素列（兼容旧版 x≈116 与 WebView2 新版 x≈48/72）
@@ -914,7 +947,8 @@ def _find_detail_next_btn_offset(dh: int) -> tuple[int, int]:
                 for yy in range(y_band_top, y_band_bot):
                     if im.getpixel((int(round(next_x)), yy)) < 210:
                         ys.append(yy)
-                next_y = int(round(sum(ys) / len(ys))) if ys else base_y
+                next_y = int(round(sum(ys) / len(ys))) if ys else (h - int(round(h * 0.047)))
+                _save_ui_cache_entry("detail_next_btn", next_x / w, next_y / h)
                 return next_x, next_y
     except Exception:
         pass
@@ -1694,91 +1728,141 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             return 0, 0, "", []
 
         def _click_main_rel(rel_x: int, rel_y: int):
-            """点击主窗口内相对坐标（相对窗口左上角）：CEF 可用 UIA/PostMessage，否则用屏幕物理点击。"""
+            """点击主窗口内相对坐标（相对窗口左上角）：优先用屏幕鼠标点击确保 WebView2/CEF 都生效。"""
             ml, mt, _, _ = win32gui.GetWindowRect(main_hwnd)
             sx, sy = ml + int(rel_x), mt + int(rel_y)
-            # 主窗口内嵌 CEF 若 UIA 可读，用后台消息点击；WebView2 一律用物理点击
-            wrhs = _collect_work_rh_list()
-            target_rh = 0
-            for r_h in wrhs:
-                try:
-                    rr = win32gui.GetWindowRect(r_h)
-                    if rr[0] <= sx <= rr[2] and rr[1] <= sy <= rr[3] and _uia_available_on_hwnd(r_h):
-                        target_rh = r_h
-                        break
-                except Exception:
-                    pass
-            if target_rh:
-                _post_click_screen_on_render(target_rh, sx, sy)
-            else:
-                try:
-                    win32gui.SetForegroundWindow(main_hwnd)
-                except Exception:
-                    pass
+            try:
+                win32gui.SetForegroundWindow(main_hwnd)
                 time.sleep(0.2)
-                _physical_click_screen(sx, sy)
+            except Exception:
+                pass
+            _physical_click_screen(sx, sy)
+
+        def _click_main_ratio(rx: float, ry: float):
+            ml, mt, mr, mb = win32gui.GetWindowRect(main_hwnd)
+            _click_main_rel(int(round((mr - ml) * rx)), int(round((mb - mt) * ry)))
+
+        # 默认固定比例种子（基于标准 1080x760 工作台窗口：工作台导航图标、横/竖排审批卡片常见位置、左侧「待处理」菜单）
+        DEFAULT_FIXED_POS = {
+            "workbench_rail": (0.028, 0.70),
+            "approval_app_card": (0.84, 0.60),
+            "pending_menu": (0.098, 0.252),
+        }
+
+        def _get_fixed_or_cached(key: str) -> tuple[float, float]:
+            c = _load_ui_cache().get(key)
+            if c and isinstance(c.get("rx"), (int, float)) and isinstance(c.get("ry"), (int, float)):
+                return float(c["rx"]), float(c["ry"])
+            return DEFAULT_FIXED_POS.get(key, (0.5, 0.5))
+
+        def _record_main_rel_pos(key: str, rel_x: float, rel_y: float):
+            ml, mt, mr, mb = win32gui.GetWindowRect(main_hwnd)
+            w, h = max(1, mr - ml), max(1, mb - mt)
+            _save_ui_cache_entry(key, rel_x / w, rel_y / h)
 
         def _navigate_to_official_pending():
-            """自动导航到官方「待处理」列表，兼容 CEF UIA 与 WebView2 纯视觉两种界面形态。"""
-            for step in range(8):
+            """按「固定/记忆坐标先试 -> 点完验证结果 -> 不对再视觉 OCR 找 -> 找到后记录坐标」自愈闭环导航。"""
+            menu_misses = 0
+            card_misses = 0
+            for step in range(12):
                 guard()
                 owner, rh, ft, nd = _find_pending_list_target()
                 if ft and _is_pending_list_text(ft):
                     return owner, rh, ft, nd
 
                 lines, ml, mt, m_ft = _main_ocr()
-                # 是否已经在「审批」应用内（左侧有 发起申请/我收到的 菜单）
                 left_menu = [(l, (t + bb) // 2, txt.strip()) for (l, t, rr, bb, txt) in lines if l < 170 and 50 < t < 460]
                 has_approval_menu = any(("我收到" in txt or "发起申请" in txt or "抄送我的" in txt) for _, _, txt in left_menu)
 
                 if has_approval_menu:
-                    # 直接找左侧菜单里精确的「待处理」文字点击
+                    # 1) 已在审批应用内：先按固定/记忆坐标点「待处理」，不对再 OCR 找
+                    rx, ry = _get_fixed_or_cached("pending_menu")
+                    # 如果记忆比例明显超出左侧菜单区域（如 >0.2），不直接用，防止误点主区域
+                    use_fixed = (0.04 <= rx <= 0.18) and menu_misses == 0
+                    if use_fixed:
+                        click_x = int(round((win32gui.GetWindowRect(main_hwnd)[2] - ml) * rx))
+                        click_y = int(round((win32gui.GetWindowRect(main_hwnd)[3] - mt) * ry))
+                        # 验证当前点击位置附近是否有菜单文字，若无（窗口宽度变化导致比例偏了）直接走视觉
+                        near_menu_txt = any(abs(l - click_x) < 55 and abs(t - click_y) < 30 for (l, t, txt) in left_menu)
+                        if near_menu_txt:
+                            heartbeat("按已记录的菜单位置尝试点击「待处理」…")
+                            _click_main_rel(click_x, click_y)
+                            time.sleep(2.5)
+                            # 快速验证：OCR 检查是否已出现待处理列表特征（或无需等待 OCR 再进循环判断）
+                            # 为节省 OCR 开销，进入下一轮循环的 _find_pending_list_target 验证；若仍在审批菜单则记 miss
+                            menu_misses += 1
+                            # 若点击后下一轮仍没进列表，下一轮就会走视觉修正；这里只尝试一次固定位置
+                            continue
+
+                    # 2) 视觉修正：OCR 找左侧菜单中的「待处理」并点击、记录位置
                     thit = next(((l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 170 and txt.strip().startswith("待处理")), None)
                     if thit:
                         l, t, rr, bb = thit
                         click_x = (l + min(rr, l + 55)) // 2
                         click_y = (t + bb) // 2
                     else:
-                        # 按「我收到的」行高动态偏移一格
-                        wol = next(((l, (t + bb) // 2, bb - t) for (l, t, rr, bb, txt) in left_menu if "我收到" in txt), None)
+                        wol = next(((l, cy, txt) for (l, cy, txt) in left_menu if "我收到" in txt), None)
                         if wol:
-                            click_x, click_y = wol[0] + 15, wol[1] + max(25, int(wol[2] * 1.8))
+                            click_x, click_y = wol[0] + 15, wol[1] + 34
                         else:
-                            click_x, click_y = 105, 190
-                    heartbeat("正在从审批左侧菜单点击「待处理」…")
+                            click_x, click_y = int((win32gui.GetWindowRect(main_hwnd)[2] - ml) * rx), int((win32gui.GetWindowRect(main_hwnd)[3] - mt) * ry)
+                    heartbeat("视觉定位左侧「待处理」菜单并点击…")
                     _click_main_rel(click_x, click_y)
+                    _record_main_rel_pos("pending_menu", click_x, click_y)
+                    menu_misses = 0
                     time.sleep(3.0)
                     continue
 
-                # 工作台宫格页：找「审批」卡片（文字精确为「审批」，排除顶部标签栏与左栏）
+                # 工作台宫格页：先按固定/记忆坐标直接点「审批」卡片，点不对再用 OCR 视觉找
+                in_workbench_grid = any(k in m_ft for k in ("全部应用", "行业资讯", "选应用", "找服务", "客户联系"))
+                if in_workbench_grid and card_misses == 0:
+                    rx, ry = _get_fixed_or_cached("approval_app_card")
+                    # 若记忆点落在左侧栏（<0.06）则不用
+                    if rx > 0.08:
+                        click_x = int(round((win32gui.GetWindowRect(main_hwnd)[2] - ml) * rx))
+                        click_y = int(round((win32gui.GetWindowRect(main_hwnd)[3] - mt) * ry))
+                        heartbeat("按固定/已记录位置尝试点击工作台「审批」卡片…")
+                        _click_main_rel(click_x, click_y)
+                        card_misses += 1
+                        time.sleep(3.5)
+                        continue
+
+                # 视觉找工作台里的「审批」卡片文字（排除顶部标签栏与左栏）
                 ap_card = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if txt.strip() in ("审批", "审批申请") and l > 65 and t > 85]
                 if ap_card:
                     l, t, rr, bb = sorted(ap_card, key=lambda x: (x[1], x[0]))[0]
-                    # 兼容竖排卡片（图标在文字上方）与横排卡片（图标在文字左侧）：直接点击文字中心最稳妥
-                    heartbeat("正在工作台中找到并点击「审批」应用…")
-                    _click_main_rel((l + rr) // 2, (t + bb) // 2)
-                    time.sleep(4.5)
+                    click_x, click_y = (l + rr) // 2, (t + bb) // 2
+                    heartbeat("视觉识别「审批」应用位置并点击…")
+                    _click_main_rel(click_x, click_y)
+                    _record_main_rel_pos("approval_app_card", click_x, click_y)
+                    card_misses = 0
+                    time.sleep(4.0)
                     continue
 
-                # 顶部标签栏已有打开的「审批」页签（y < 45）
-                top_tab = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if t < 45 and l > 55 and txt.strip() in ("审批", "审批 ")]
-                if top_tab:
-                    l, t, rr, bb = top_tab[0]
-                    heartbeat("正在切换到顶部已打开的「审批」标签页…")
-                    _click_main_rel((l + rr) // 2, (t + bb) // 2)
-                    time.sleep(3.5)
-                    continue
+                # 顶部标签栏已有打开的「审批」页签（y < 45）且不在工作台页
+                if not in_workbench_grid:
+                    top_tab = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if t < 45 and l > 55 and txt.strip() in ("审批", "审批 ")]
+                    if top_tab:
+                        l, t, rr, bb = top_tab[0]
+                        heartbeat("切换到顶部「审批」标签页…")
+                        _click_main_rel((l + rr) // 2, (t + bb) // 2)
+                        time.sleep(3.5)
+                        continue
 
-                # 兜底：点击左侧导航栏「工作台」（文字上方图标）
-                heartbeat("正在打开左侧导航栏「工作台」…")
+                # 不在工作台页（聊天页等）：先点固定/记忆「工作台」导航图标位置，必要时再视觉校准
+                heartbeat("打开左侧导航栏「工作台」…")
+                rx, ry = _get_fixed_or_cached("workbench_rail")
                 rail = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 65 and "工作台" in txt and t > 80]
                 if rail:
                     l, t, rr, bb = rail[0]
-                    _click_main_rel((l + rr) // 2, max(40, t - 15))
+                    click_x, click_y = (l + rr) // 2, max(40, t - 15)
+                    _record_main_rel_pos("workbench_rail", click_x, click_y)
                 else:
-                    mw, mh_h = win32gui.GetWindowRect(main_hwnd)[2] - ml, win32gui.GetWindowRect(main_hwnd)[3] - mt
-                    _click_main_rel(max(15, int(mw * 0.028)), int(mh_h * 0.7))
+                    click_x = int(round((win32gui.GetWindowRect(main_hwnd)[2] - ml) * rx))
+                    click_y = int(round((win32gui.GetWindowRect(main_hwnd)[3] - mt) * ry))
+                _click_main_rel(click_x, click_y)
                 time.sleep(3.0)
+                card_misses = 0
 
             return _find_pending_list_target()
 
@@ -1857,6 +1941,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             _post_click_screen_on_render(pending_list_rh, first_tx if first_tx > r0f[0] else r0f[0] + first_tx, first_ty if first_ty > r0f[1] else r0f[1] + first_ty)
         else:
             _smart_click_screen(first_tx, first_ty, None, main_hwnd)
+        detail_hwnd = None
         for _ in range(24):
             time.sleep(0.5)
             guard()
@@ -1864,6 +1949,17 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             if cefs:
                 detail_hwnd = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
                 break
+        # 若固定/缓存行位置没弹出详情，用 OCR 重新定位「审批中」行再点一次
+        if not detail_hwnd:
+            p_rows_retry = _get_pending_rows()
+            if p_rows_retry:
+                _smart_click_screen(p_rows_retry[0][1], p_rows_retry[0][0], None, main_hwnd)
+                for _ in range(20):
+                    time.sleep(0.5)
+                    cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
+                    if cefs:
+                        detail_hwnd = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
+                        break
         if not detail_hwnd:
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_CARDS",
@@ -1942,25 +2038,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             action, reason = decide_scan_action(ext_id0, status0, existing_pending_ids, existing_ids, set(catalog.keys()))
 
             def _advance_or_stop(tail_msg: str) -> bool:
-                """翻到待处理下一页；翻不动或达到官方总数则返回 True 表示结束。"""
+                """翻到待处理下一页：先试记忆/固定坐标，翻不动再用像素扫描重新定位 > 按钮并更新缓存；翻不动才结束。"""
                 nonlocal detail_hwnd, rh, reached_list_end
-                time.sleep(interval_sec + random.uniform(0, 0.8))
-                guard()
-                if not win32gui.IsWindow(detail_hwnd):
-                    st["message"] = tail_msg
-                    reached_list_end = True
-                    return True
-                rh_c = _get_render_hwnd(detail_hwnd) or rh
-                try:
-                    dl_c, dt_c, _, _ = win32gui.GetWindowRect(detail_hwnd)
-                except Exception:
-                    st["message"] = tail_msg
-                    reached_list_end = True
-                    return True
-                off_x, off_y = _find_detail_next_btn_offset(detail_hwnd)
-                _smart_click_screen(dl_c + off_x, dt_c + off_y, rh_c if _uia_available_on_hwnd(rh_c) else None, detail_hwnd)
-                for _ in range(12):
-                    time.sleep(0.8)
+                for attempt in range(2):
+                    time.sleep(interval_sec + random.uniform(0, 0.8))
                     guard()
                     if not win32gui.IsWindow(detail_hwnd):
                         st["message"] = tail_msg
@@ -1968,13 +2049,29 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         return True
                     rh_c = _get_render_hwnd(detail_hwnd) or rh
                     try:
-                        ft_c, nd_c = _read_detail_uia(rh_c, *win32gui.GetWindowRect(detail_hwnd)[:2])
+                        dl_c, dt_c, _, _ = win32gui.GetWindowRect(detail_hwnd)
                     except Exception:
-                        continue
-                    nid = extract_approval_no(nd_c, ft_c)
-                    if nid and nid != ext_id0 and _looks_like_approval_detail(ft_c, nd_c, nid):
-                        time.sleep(1.5)
-                        return False
+                        st["message"] = tail_msg
+                        reached_list_end = True
+                        return True
+                    off_x, off_y = _find_detail_next_btn_offset(detail_hwnd, force_scan=(attempt > 0))
+                    _smart_click_screen(dl_c + off_x, dt_c + off_y, rh_c if _uia_available_on_hwnd(rh_c) else None, detail_hwnd)
+                    for _ in range(10 if attempt == 0 else 8):
+                        time.sleep(0.8)
+                        guard()
+                        if not win32gui.IsWindow(detail_hwnd):
+                            st["message"] = tail_msg
+                            reached_list_end = True
+                            return True
+                        rh_c = _get_render_hwnd(detail_hwnd) or rh
+                        try:
+                            ft_c, nd_c = _read_detail_uia(rh_c, *win32gui.GetWindowRect(detail_hwnd)[:2])
+                        except Exception:
+                            continue
+                        nid = extract_approval_no(nd_c, ft_c)
+                        if nid and nid != ext_id0 and _looks_like_approval_detail(ft_c, nd_c, nid):
+                            time.sleep(1.5)
+                            return False
                 st["message"] = tail_msg
                 reached_list_end = True
                 return True
