@@ -102,7 +102,7 @@ async function init() {
     document.getElementById('impFileList').textContent = files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '';
   });
   const hashPage = (location.hash || '').replace(/^#/, '');
-  if (['workbench', 'sim', 'import', 'runs'].includes(hashPage)) switchPage(hashPage);
+  if (['workbench', 'runs'].includes(hashPage)) switchPage(hashPage);
   const wantApproval = new URLSearchParams(location.search).get('approval');
   if (wantApproval) { state.selectedApprovalId = wantApproval; await loadDetail(wantApproval); renderApprovalList((await api('/api/approvals?pending_only=1')).approvals || []); }
   setInterval(pollTick, 1100);
@@ -138,7 +138,6 @@ let liveFetchClearTimer = null;
 
 function applyPlatformUI(doc) {
   if (!doc || doc.platform !== 'Windows') return;
-  document.querySelectorAll('.nav-tab[data-page="import"], .nav-tab[data-page="sim"]').forEach(el => { el.style.display = ''; });
   const btnFetch = document.getElementById('btnFetchLive');
   if (btnFetch) btnFetch.textContent = '开始抓取';
   const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
@@ -1447,6 +1446,13 @@ const SRC_SHORT_LABEL = (s) => {
 
 async function openCleanupModal() {
   document.getElementById('cleanupModal').style.display = 'flex';
+  // 加载当前数据目录到设置框
+  api('/api/data-dir').then(d => {
+    const cur = document.getElementById('dataDirCurrentPath');
+    const inp = document.getElementById('dataDirInput');
+    if (cur) cur.textContent = '当前：' + d.data_dir;
+    if (inp && document.activeElement !== inp) inp.value = d.data_dir;
+  }).catch(() => {});
   document.getElementById('cleanupPreviewBox').textContent = '正在加载本地审批数据…';
   document.getElementById('btnCleanupExec').disabled = true;
   cleanupState.selected.clear();
@@ -1470,6 +1476,36 @@ async function openCleanupModal() {
 
 function closeCleanupModal() {
   document.getElementById('cleanupModal').style.display = 'none';
+}
+
+async function submitChangeDataDir() {
+  const inp = document.getElementById('dataDirInput');
+  const newDir = (inp.value || '').trim();
+  const migrate = document.getElementById('dataDirMigrate').checked;
+  if (!newDir) { toast('请填写新的数据保存目录绝对路径', 3500); return; }
+  const tip = migrate
+    ? `确定将当前所有审批数据、附件和数据库复制并迁移到：\n${newDir}\n\n迁移后新抓取和后续数据都会保存到新目录（旧目录原文件保留不删）。`
+    : `确定只切换数据读写位置到（不复制旧数据）：\n${newDir}`;
+  if (!window.confirm(tip)) return;
+  const btn = document.getElementById('btnChangeDataDir');
+  btn.disabled = true;
+  btn.textContent = '正在处理…';
+  try {
+    const res = await postJson('/api/data-dir', { data_dir: newDir, migrate });
+    toast(res.message || '数据目录已切换', 6000);
+    document.getElementById('dataDirCurrentPath').textContent = '当前：' + res.data_dir;
+    // 重新加载新目录下的运行记录和审批列表
+    state.runId = '';
+    state.selectedApprovalId = '';
+    closeCleanupModal();
+    await loadRunsSelect();
+    await refreshAll();
+  } catch (e) {
+    toast('切换失败：' + e.message, 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存并切换';
+  }
 }
 
 function updateCleanupPreviewBox(html, isErr) {

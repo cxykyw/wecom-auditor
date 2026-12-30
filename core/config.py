@@ -37,6 +37,20 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return cfg
 
 
+def save_local_override(updates: dict[str, Any]) -> Path:
+    """把运行时修改的配置项（如 app.data_dir）合并写入 config/local.yaml，重启后依然生效。"""
+    local_path = PROJECT_ROOT / "config" / "local.yaml"
+    existing: dict[str, Any] = {}
+    if local_path.is_file():
+        with open(local_path, "r", encoding="utf-8") as f:
+            existing = yaml.safe_load(f) or {}
+    _deep_merge(existing, updates)
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(local_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(existing, f, allow_unicode=True, sort_keys=False)
+    return local_path
+
+
 def load_rules_config(path: str | Path | None = None) -> dict[str, Any]:
     p = Path(path) if path else PROJECT_ROOT / "config" / "rules.yaml"
     with open(p, "r", encoding="utf-8") as f:

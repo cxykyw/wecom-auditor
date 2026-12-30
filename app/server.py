@@ -486,6 +486,11 @@ class Handler(BaseHTTPRequestHandler):
                 from app.cleanup import list_cleanup_overview
 
                 self._send_json(list_cleanup_overview(CTX.Session, CTX.dirs["root"]))
+            elif path == "/api/data-dir":
+                self._send_json({
+                    "data_dir": str(CTX.cfg["app"]["data_dir"]),
+                    "project_root": str(PROJECT_ROOT),
+                })
             elif path == "/api/report":
                 self._api_report(q.get("run_id", ""), download=True)
             elif path == "/api/file":
@@ -566,6 +571,11 @@ class Handler(BaseHTTPRequestHandler):
                 from app.cleanup import execute_cleanup
 
                 self._send_json(execute_cleanup(CTX.Session, CTX.dirs["root"], body.get("run_ids") or [], body.get("approval_ids") or []))
+            elif path == "/api/data-dir":
+                from app.data_dir import rebind_data_dir
+
+                res = rebind_data_dir(CTX, str(body.get("data_dir") or ""), bool(body.get("migrate", True)))
+                self._send_json(res)
             else:
                 self._send_json({"error": "接口不存在"}, 404)
         except Exception as exc:

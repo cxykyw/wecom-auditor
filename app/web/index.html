@@ -14,8 +14,6 @@
     </div>
     <nav class="nav-tabs">
       <button class="nav-tab active" data-page="workbench" onclick="switchPage('workbench')">工作台</button>
-      <button class="nav-tab" data-page="sim" style="display:none" onclick="switchPage('sim')">模拟演示</button>
-      <button class="nav-tab" data-page="import" style="display:none" onclick="switchPage('import')">导入材料</button>
       <button class="nav-tab" data-page="runs" onclick="switchPage('runs')">运行记录</button>
       <button class="nav-tab" data-page="cleanup" onclick="openCleanupModal()">数据清理</button>
     </nav>
@@ -269,6 +267,23 @@
         <button class="modal-close" onclick="closeCleanupModal()">✕</button>
       </div>
       <div class="modal-body">
+        <div style="border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:14px;background:#f8fafc">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <b style="font-size:13.5px">数据保存目录（data 目录位置）</b>
+            <span class="small muted" id="dataDirCurrentPath"></span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+            <input id="dataDirInput" class="input" style="flex:1;min-width:280px" placeholder="输入新的绝对路径，例如 D:\审批核验数据" />
+            <label style="font-size:12px;color:#475569;display:flex;align-items:center;gap:4px;cursor:pointer">
+              <input type="checkbox" id="dataDirMigrate" checked /> 迁移当前数据到新目录
+            </label>
+            <button class="btn btn-sm btn-primary" id="btnChangeDataDir" onclick="submitChangeDataDir()">保存并切换</button>
+          </div>
+          <div class="small muted" style="margin-top:6px">
+            勾选迁移：会把数据库、已下载附件原件、解析结果和报告复制到新目录并自动更新路径引用（旧目录文件保留，确认无误后可手动删除）。<br/>
+            不勾选迁移：只切换后续读写位置（新目录已有数据库则直接使用，否则从空库开始）。
+          </div>
+        </div>
         <div class="callout callout-warn" style="margin-bottom:12px">
           <b>清理前先看这里：</b>删除的是本系统本地保存的审批记录、审核结论、人工复核记录和对应的归档文件。
           <b>不会影响企业微信客户端里的原始单据</b>；清理后如果再次抓取到同一张单，会作为新单据重新解析入库。
