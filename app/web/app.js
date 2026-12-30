@@ -103,6 +103,8 @@ async function init() {
   });
   const hashPage = (location.hash || '').replace(/^#/, '');
   if (['workbench', 'sim', 'import', 'runs'].includes(hashPage)) switchPage(hashPage);
+  const wantApproval = new URLSearchParams(location.search).get('approval');
+  if (wantApproval) { state.selectedApprovalId = wantApproval; await loadDetail(wantApproval); renderApprovalList((await api('/api/approvals?pending_only=1')).approvals || []); }
   setInterval(pollTick, 1100);
   resumeLiveFetchIfRunning();
 }
@@ -214,6 +216,7 @@ function pollLiveFetch(jobId) {
         await refreshAll();
       } else if (st.ok) {
         toast(st.message || '最新单据已抓取过，本次无新单据需要解析', 5200);
+        await refreshAll();
       } else {
         toast(st.message || '未抓到审批单', 5200);
       }
@@ -235,29 +238,36 @@ async function resumeLiveFetchIfRunning() {
 
 async function refreshAll() {
   await Promise.all([loadRunsSelect(), loadApprovals()]);
-  const ov = await api('/api/overview?run_id=' + encodeURIComponent(state.runId));
+  const ov = await api('/api/overview?run_id=' + encodeURIComponent(state.runId)).catch(() => ({ run_id: state.runId, counts: {} }));
   renderRunnerAndKpis(ov);
-  if (!state.selectedApprovalId && state.runId) {
-    // 默认选中第一条有异常的审批，方便演示时一眼看到核验证据。
-    const ex = await api('/api/approvals?run_id=' + encodeURIComponent(state.runId) + '&filter=exception');
-    if (ex.approvals && ex.approvals.length) {
-      state.selectedApprovalId = ex.approvals[0].id;
-      renderApprovalList(ex.approvals);
-      await loadDetail(state.selectedApprovalId);
-    } else {
-      await autoSelectFirst();
-    }
-  } else if (state.selectedApprovalId) {
+  // 校验当前选中的单据是否仍在待审列表中（如果已变成已通过/已驳回则从右侧清掉并自动选第一条）
+  const listParams = new URLSearchParams({ pending_only: '1', filter: state.filter || 'all', q: state.search || '' });
+  const curList = await api('/api/approvals?' + listParams.toString()).catch(() => ({ approvals: [] }));
+  const stillPending = curList.approvals && curList.approvals.some(a => a.id === state.selectedApprovalId);
+  if (!state.selectedApprovalId || !stillPending) {
+    await autoSelectFirst();
+  } else {
     await loadDetail(state.selectedApprovalId);
   }
 }
 
 async function autoSelectFirst() {
-  const list = await api('/api/approvals?run_id=' + encodeURIComponent(state.runId));
+  const params = new URLSearchParams({ pending_only: '1', filter: state.filter || 'all', q: state.search || '' });
+  const list = await api('/api/approvals?' + params.toString());
   if (list.approvals && list.approvals.length) {
     state.selectedApprovalId = list.approvals[0].id;
     renderApprovalList(list.approvals);
     await loadDetail(state.selectedApprovalId);
+  } else {
+    state.selectedApprovalId = '';
+    state.detail = null;
+    stopAiPolling();
+    const tabs = document.getElementById('detailTabs');
+    if (tabs) tabs.style.display = 'none';
+    document.getElementById('approvalDetailHeader').classList.add('empty-state');
+    document.getElementById('approvalDetailHeader').innerHTML = '当前没有待审批的审批中事项';
+    document.getElementById('detailBody').innerHTML = '<div class="empty-state" style="padding:50px 20px">所有已抓取的待审事项均已处理完毕。新提交的审批单点击「开始抓取」即可自动出现在这里。</div>';
+    renderApprovalList([]);
   }
 }
 
@@ -341,8 +351,7 @@ function downloadReport() {
 }
 
 async function loadApprovals() {
-  if (!state.runId) { document.getElementById('approvalList').innerHTML = '<div class="empty-state">暂无批次数据</div>'; return; }
-  const params = new URLSearchParams({ run_id: state.runId, filter: state.filter, q: state.search });
+  const params = new URLSearchParams({ pending_only: '1', filter: state.filter, q: state.search });
   const data = await api('/api/approvals?' + params.toString());
   renderApprovalList(data.approvals || []);
 }
@@ -377,11 +386,29 @@ function renderApprovalList(items) {
     const isToday = tm && Number(tm[1]) === nowD.getFullYear() && Number(tm[2]) === nowD.getMonth() + 1 && Number(tm[3]) === nowD.getDate();
     const timeLabel = tm ? (isToday ? tm[4] : `${Number(tm[2])}-${Number(tm[3])} ${tm[4]}`) : '';
     const timeTag = timeLabel ? `<span class="ap-time-tag">${esc(timeLabel)}</span>` : '';
+    const amtTag = amountListTagHtml(a);
     return `<div class="ap-item ${a.id === state.selectedApprovalId ? 'selected' : ''} ${isRpa ? 'rpa-active' : ''}" onclick="selectApproval('${a.id}')">
       <div class="ap-line1"><span class="status-dot ${dotCls}"></span><span class="ap-title">${esc(approvalTitle(a))}</span>${timeTag}<b class="ap-amt">¥${fmtAmt(a.amount)}</b></div>
-      <div class="ap-line2"><span class="ap-dept">${esc(a.department || '')}</span><span class="ap-st-muted">${isRpa ? '处理中' : esc(a.status || '')}</span></div>
+      <div class="ap-line2"><span class="ap-dept">${esc(a.department || '')}</span>${amtTag}</div>
     </div>`;
   }).join('');
+}
+
+function amountListTagHtml(a) {
+  const st = a.amount_status || '';
+  if (st === 'PASS') return '<span class="amt-list-tag ok">金额一致</span>';
+  if (st === 'MISMATCH') {
+    const diffTxt = a.amount_diff ? ` 差¥${fmtAmt(a.amount_diff)}` : '';
+    return `<span class="amt-list-tag bad">不一致${diffTxt}</span>`;
+  }
+  if (st === 'REVIEW' || st === 'ERROR') {
+    if (a.amount_receipt_sum && a.amount_diff && Math.abs(Number(a.amount_diff)) >= 0.01) {
+      return `<span class="amt-list-tag warn">差¥${fmtAmt(a.amount_diff)}</span>`;
+    }
+    return '<span class="amt-list-tag warn">待核对</span>';
+  }
+  if (st === 'NOT_APPLICABLE') return '<span class="amt-list-tag muted">金额不适用</span>';
+  return `<span class="ap-st-muted">${esc(a.status || '')}</span>`;
 }
 
 let searchTimer = null;
@@ -480,6 +507,8 @@ function renderDetailHeader() {
   const shortTitle = approvalTitle(a);
   const st = a.status || '审批中';
   const stCls = st.includes('已通过') ? 'wc-st-ok' : (st.includes('驳回') ? 'wc-st-danger' : 'wc-st-doing');
+  const tabs = document.getElementById('detailTabs');
+  if (tabs) tabs.style.display = '';
   document.getElementById('approvalDetailHeader').classList.remove('empty-state');
   document.getElementById('approvalDetailHeader').innerHTML = `
     <div class="wc-head-main">
@@ -497,11 +526,8 @@ function renderDetailBody() {
   if (!d) { body.innerHTML = '<div class="empty-state">请选择左侧审批</div>'; return; }
   state.evidencePool = [];
   state.attPool = [];
-  const pendingCount = d.results.filter(r => ['MISMATCH', 'MISSING', 'REVIEW', 'ERROR'].includes(r.status) && r.review_decision !== '误报/不适用').length;
-  const fBtn = document.querySelector('.dtab[data-dtab="findings"]');
-  if (fBtn) fBtn.innerHTML = `复核${pendingCount ? ` <span class="dtab-count">${pendingCount}</span>` : ''}`;
   if (state.detailTab === 'detail') body.innerHTML = renderNativeDetail(d);
-  else if (state.detailTab === 'findings') body.innerHTML = renderFindings(d);
+  else if (state.detailTab === 'findings') { state.detailTab = 'detail'; body.innerHTML = renderNativeDetail(d); }
   else if (state.detailTab === 'tech') body.innerHTML = renderTechTab(d);
   else if (state.detailTab === 'form') body.innerHTML = renderFormTab(d);
   else if (state.detailTab === 'files') body.innerHTML = renderFilesTab(d);
@@ -665,7 +691,11 @@ function renderFlowHtml(flow) {
 
 function renderNativeDetail(d) {
   const m = buildNativeFormModel(d);
-  const rowsHtml = m.rows.map(r => `<div class="wc-frow"><div class="wc-flabel">${esc(r.label)}</div><div class="wc-fval"><div class="wc-fval-main">${esc(r.value)}</div>${r.sub ? `<div class="wc-fval-sub">${esc(r.sub)}</div>` : ''}</div></div>`).join('');
+  const rowsHtml = m.rows.map(r => {
+    const isAmtRow = r.label === '费用金额' || r.label === '金额';
+    const tag = isAmtRow ? amountInlineTagHtml(d) : '';
+    return `<div class="wc-frow"><div class="wc-flabel">${esc(r.label)}</div><div class="wc-fval"><div class="wc-fval-main">${esc(r.value)}${tag}</div>${r.sub ? `<div class="wc-fval-sub">${esc(r.sub)}</div>` : ''}</div></div>`;
+  }).join('');
   const attLabel = d.approval.approval_type === '采购申请' ? '费用凭证' : '附件';
   state._attChildMap = {};
   (d.file_tree || []).forEach(n => {
@@ -692,13 +722,120 @@ function renderNativeDetail(d) {
     return `${card}<div class="wc-child-box" id="arch-children-${esc(a.id)}" style="margin:4px 0 10px 12px">${kidsHtml}</div>`;
   }).join('') : '<div class="wc-none">无</div>';
 
-  return `<div class="wc-form-card">
+  return `<div id="amountAuditSlot">${renderAmountAuditBlock(d)}</div>
+    <div id="aiInlineSlot">${renderAiInlineBlock()}</div>
+    <div class="wc-form-card" style="margin-top:10px">
       ${rowsHtml}
       <div class="wc-frow wc-frow-att"><div class="wc-flabel">${attLabel}</div><div class="wc-fval">${bizHtml}</div></div>
     </div>
-    <div id="aiInlineSlot">${renderAiInlineBlock()}</div>
     <div class="wc-section-title flow-title">审批流程</div>
     <div class="wc-flow-flat">${renderFlowHtml(d.flow)}</div>`;
+}
+
+function isReviewOpen(r) {
+  return r.review_decision && r.review_decision !== '补充说明';
+}
+
+function amountInlineTagHtml(d) {
+  const rs = (d.results || []).filter(r => r.rule_id === 'AMOUNT_MATCH');
+  const r = rs[0];
+  if (!r) return '';
+  if (r.status === 'PASS') return '<span class="amt-pill ok">✓ 金额一致</span>';
+  if (r.status === 'MISMATCH') {
+    const diff = (r.comparison || {}).diff;
+    return `<span class="amt-pill bad">✕ 金额不一致${diff !== undefined && diff !== '' ? ' · 差 ¥' + fmtAmt(Math.abs(Number(diff))) : ''}</span>`;
+  }
+  if (r.status === 'REVIEW' || r.status === 'ERROR') return '<span class="amt-pill warn">金额待核对</span>';
+  return '';
+}
+
+function parseNum(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(String(v).replace(/[¥元,\s]/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
+function renderAmountAuditBlock(d) {
+  const list = (d.results || []).filter(r => r.rule_id === 'AMOUNT_MATCH');
+  if (!list.length) {
+    return `<div class="amt-card pending"><div class="amt-card-head"><div class="amt-card-title">金额核对</div><span class="amt-badge gray">未核验</span></div><div class="amt-sub-note">尚未生成金额核对结果</div></div>`;
+  }
+  // 主结果优先取非「误报/不适用」记录
+  const r = list.find(x => !isReviewOpen(x)) || list[0];
+  const comp = r.comparison || {};
+  const formAmt = parseNum(comp.form_amount ?? comp.budget_amount ?? comp.approval_amount ?? d.approval.amount);
+  const otherAmt = parseNum(comp.receipt_sum ?? comp.quote_amount ?? comp.payment_amount);
+  const otherLabel = comp.receipt_sum !== undefined ? '票据价税合计' : (comp.quote_amount !== undefined ? '报价金额' : (comp.payment_amount !== undefined ? '附件付款金额' : '票据合计'));
+  const formLabel = comp.budget_amount !== undefined ? '采购预算' : '申请金额';
+  const diffNum = parseNum(comp.diff);
+  const diffAbs = diffNum !== null ? Math.abs(diffNum) : (formAmt !== null && otherAmt !== null ? Math.abs(formAmt - otherAmt) : null);
+  const diffDir = (formAmt !== null && otherAmt !== null) ? (formAmt > otherAmt ? '申请金额多报 / 高于票据' : (formAmt < otherAmt ? '申请金额低于票据合计' : '无差额')) : '';
+
+  let level = 'pending';
+  let badgeCls = 'gray';
+  let badgeText = '待确认';
+  if (r.status === 'PASS') { level = 'pass'; badgeCls = 'ok'; badgeText = '通过'; }
+  else if (r.status === 'MISMATCH') { level = 'fail'; badgeCls = 'bad'; badgeText = '不通过'; }
+  else if (r.status === 'REVIEW' || r.status === 'ERROR') { level = 'review'; badgeCls = 'warn'; badgeText = '待确认'; }
+  else { level = 'na'; badgeCls = 'gray'; badgeText = '不适用'; }
+
+  // 只展示上面三列数字看不出来的信息：不通过时的差额拆解，或无法比对的原因
+  let breakdownHtml = '';
+  if (level === 'fail' || level === 'review' || level === 'na') {
+    const parts = [];
+    if (formAmt !== null && otherAmt !== null) {
+      parts.push(`<div class="amt-calc-line">申请 ¥${fmtAmt(formAmt.toFixed(2))} − ${otherLabel} ¥${fmtAmt(otherAmt.toFixed(2))} = <b class="${diffAbs && diffAbs >= 0.01 ? 'red' : ''}">${diffNum !== null && diffNum < 0 ? '−' : ''}¥${fmtAmt((diffAbs || 0).toFixed(2))}</b>${diffDir && diffAbs >= 0.01 ? `<span class="amt-dir">${esc(diffDir)}</span>` : ''}</div>`);
+    }
+    const cItems = Array.isArray(comp.receipt_items) ? comp.receipt_items : [];
+    if (cItems.length) {
+      const listHtml = cItems.map(it => `<div class="amt-ticket-row">
+        <span class="amt-ticket-name" title="${esc(it.name)}">${esc(it.name)}</span>
+        ${it.invoice_no ? `<span class="amt-ticket-no">${esc(it.invoice_no)}</span>` : ''}
+        <b>¥${fmtAmt(it.amount)}</b>
+      </div>`).join('');
+      parts.push(`<details class="amt-tickets">
+        <summary>票据明细（共 ${cItems.length} 张，合计 ¥${fmtAmt((otherAmt ?? 0).toFixed(2))}）${comp.missing_amount_invoice_count > 0 ? ` · 另有 ${comp.missing_amount_invoice_count} 份未识别金额` : ''}<span class="amt-tickets-hint">点击展开全部</span></summary>
+        <div class="amt-tickets-list">${listHtml}</div>
+      </details>`);
+    } else if (comp.missing_amount_invoice_count > 0 || otherAmt === null) {
+      parts.push(`<div class="amt-sub-note">${otherAmt !== null ? `另有 ${comp.missing_amount_invoice_count} 份票据未识别到价税合计，差额需补识后再核对` : '未识别到票据金额，无法自动比对'}</div>`);
+    }
+    breakdownHtml = parts.join('');
+  }
+
+  const reviewHtml = renderInlineReviewActions(r);
+  const reviewedTag = r.review_decision ? `<span class="review-done-inline" style="font-size:12px">已处理：${esc(r.review_decision)}</span>` : '';
+
+  return `<div class="amt-card ${level}" id="amount-card-${esc(r.id)}">
+    <div class="amt-card-head">
+      <div class="amt-card-title">金额核对</div>
+      <div class="amt-head-right">${reviewedTag}<span class="amt-badge ${badgeCls}">${badgeText}</span>${reviewHtml.toggleBtn}</div>
+    </div>
+    <div class="amt-compare-grid">
+      <div class="amt-kv"><span>${formLabel}</span><b>¥${formAmt !== null ? fmtAmt(formAmt.toFixed(2)) : esc(d.approval.amount || '-')}</b></div>
+      <div class="amt-kv"><span>${otherLabel}</span><b>${otherAmt !== null ? '¥' + fmtAmt(otherAmt.toFixed(2)) : '未识别'}</b></div>
+      <div class="amt-kv diff"><span>差额</span><b class="${level === 'fail' ? 'red' : ''}">${diffAbs !== null ? '¥' + fmtAmt(diffAbs.toFixed(2)) : '待定'}</b></div>
+    </div>
+    ${breakdownHtml}
+    ${reviewHtml.box}
+  </div>`;
+}
+
+function renderInlineReviewActions(r) {
+  const isOpen = state.openReviewIds.has(r.id);
+  const box = r.status === 'PASS' || r.status === 'NOT_APPLICABLE' ? { toggleBtn: '', box: '' } : {
+    toggleBtn: `<button class="link-btn" onclick="toggleReviewEditor('${r.id}')">${r.review_decision ? '修改复核备注' : '复核 / 备注'}</button>`,
+    box: `<div class="review-box" id="rvbox_${r.id}" style="${isOpen ? '' : 'display:none'}">
+      <textarea class="input" rows="2" placeholder="备注（可选）" id="note_${r.id}">${esc(r.review_note || '')}</textarea>
+      <div class="rb-actions">
+        <button class="btn btn-sm btn-warn-outline" onclick="submitReview('${r.id}','确认异常')">确认异常</button>
+        <button class="btn btn-sm btn-outline" onclick="submitReview('${r.id}','误报/不适用')">误报/不适用</button>
+        <button class="btn btn-sm btn-outline" onclick="submitReview('${r.id}','信息不足')">信息不足</button>
+        <button class="btn btn-sm btn-outline" onclick="submitReview('${r.id}','补充说明')">保存补充说明</button>
+      </div>
+    </div>`,
+  };
+  return box;
 }
 
 function renderTechTab(d) {
@@ -817,7 +954,9 @@ async function openAiActionModal() {
   if (!state.detail) return toast('请先选择一条审批');
   try { state.aiStatus = await api('/api/ai-assist/status'); } catch (e) { state.aiStatus = null; }
   if (state.aiStatus && state.aiStatus.enabled) {
-    switchDetailTab('findings');
+    switchDetailTab('detail');
+    const slot = document.getElementById('aiInlineSlot');
+    if (slot) slot.scrollIntoView({ behavior: 'smooth', block: 'center' });
     if (!state.aiReview) await requestAiReview(false);
     return;
   }
@@ -864,7 +1003,9 @@ async function requestAiReview(demo) {
   if (demo) {
     state.aiReview = buildLocalDemoReview(state.detail);
     state.aiError = '';
-    switchDetailTab('findings');
+    switchDetailTab('detail');
+    const slot = document.getElementById('aiInlineSlot');
+    if (slot) slot.scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
   if (state.aiStatus && state.aiStatus.enabled === false) {
@@ -874,7 +1015,7 @@ async function requestAiReview(demo) {
   const reqApprovalId = state.detail.approval.id;
   state.aiLoading = true;
   state.aiError = '';
-  switchDetailTab('findings');
+  switchDetailTab('detail');
   try {
     const res = await postJson('/api/approvals/' + encodeURIComponent(reqApprovalId) + '/ai-review', { demo: false });
     if (state.selectedApprovalId !== reqApprovalId) return;
@@ -971,7 +1112,7 @@ function fillAiNote(idx) {
   const target = d.results.find(r => ['MISMATCH', 'MISSING', 'REVIEW', 'ERROR'].includes(r.status) && r.review_decision !== '误报/不适用');
   if (!target) { toast('当前没有待确认的规则提示可挂接备注；可先复制追问话术线下确认。', 4200); return; }
   state.openReviewIds.add(target.id);
-  if (state.detailTab !== 'findings') switchDetailTab('findings');
+  if (state.detailTab !== 'detail') switchDetailTab('detail');
   const box = document.getElementById('rvbox_' + target.id);
   const input = document.getElementById('note_' + target.id);
   if (box) box.style.display = 'flex';
@@ -1456,8 +1597,7 @@ function renderDoctor(doc) {
   if (!doc) return;
   const row = (k, ok, detail) => `<div class="doctor-row"><span>${esc(k)}</span><span>${ok === null ? esc(detail) : `<b style="color:${ok ? '#248a52' : '#d9483b'}">${ok ? '可用' : '缺失'}</b> <span class="muted small">${esc(detail || '')}</span>`}</span></div>`;
   document.getElementById('doctorInfo').innerHTML =
-    row('Tesseract OCR 引擎', doc.tesseract_ok, '本机离线执行') +
-    row('中文语言包 chi_sim', doc.chi_sim_ok, '项目 vendor/tessdata 内') +
+    row('RapidOCR 中文识别引擎', doc.rapidocr_ok !== false, '内置 PP-OCRv4 模型，本机离线识别') +
     row('扫描 PDF 渲染器 pdftoppm', doc.pdftoppm_ok, '本机 Poppler') +
     row(`${doc.platform || 'Mac'} 企业微信客户端`, null, doc.wecom_pc_installed ? '已安装' : '未安装或未检测到') +
     `<div class="doctor-row"><span>本地数据目录</span><span class="mono small">${esc(doc.data_dir)}</span></div>`;

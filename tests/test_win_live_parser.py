@@ -5,6 +5,9 @@ from pathlib import Path
 
 from adapters.wecom_win.live_collector import (
     _download_declared_attachments,
+    _looks_like_approval_detail,
+    decide_scan_action,
+    extract_detail_status,
     build_catalog_entry,
     extract_approval_no,
     load_existing_approval_ids,
@@ -323,3 +326,49 @@ def test_truncated_ellipsis_filename_still_matched(tmp_path):
         submit_time="2026/12/29 12:01", now_ts=sub_ts + 3600,
     )
     assert got2 == f1
+
+
+def test_looks_like_approval_detail_filters_reminder_and_list():
+    # 真实审批单：含审批编号标签与数字编号
+    real_nodes = [{"name": "审批编号"}, {"name": "202612290001"}, {"name": "提交时间"}]
+    assert _looks_like_approval_detail("审批编号 202612290001", real_nodes, "202612290001")
+    # 审批提醒卡片/页面：待处理审批数，没有提交时间，也不该有审批编号
+    rem_nodes = [{"name": "审批提醒"}, {"name": "6"}, {"name": "待处理审批数"}]
+    assert not _looks_like_approval_detail("待处理审批数 6 前往审批", rem_nodes, "")
+    # 即使提醒文本里出现了别的数字串，只要没有「审批编号」标签也排除
+    fake_id_nodes = [{"name": "20261229"}, {"name": "待处理审批数"}]
+    assert not _looks_like_approval_detail("提醒列表 20261229 待处理审批数", fake_id_nodes, "20261229")
+
+
+def test_extract_detail_status():
+    nodes = [
+        {"name": "日月的报销", "rect": [124, 48, 200, 67]},
+        {"name": "已驳回", "rect": [206, 50, 250, 66]},
+        {"name": "审批编号", "rect": [74, 114, 130, 133]},
+        {"name": "202612290099", "rect": [158, 114, 257, 133]},
+    ]
+    assert extract_detail_status(nodes) == "已驳回"
+    # 回退到 DOM 顺序在审批编号之前的状态
+    nodes2 = [{"name": "已通过", "rect": [0, 0, 0, 0]}, {"name": "审批编号"}]
+    assert extract_detail_status(nodes2) == "已通过"
+
+
+def test_decide_scan_action_pending_only_and_dedup():
+    existing_pending = {"100"}
+    existing_all = {"100", "200", "300"}
+    # 已通过/已同意/已驳回的新单：跳过继续翻，不触发停止
+    for st in ("已通过", "已同意", "已驳回", "已撤回"):
+        act, _ = decide_scan_action("999", st, existing_pending, existing_all, set())
+        assert act == "skip"
+    # 新审批中单据：抓取
+    act, _ = decide_scan_action("101", "审批中", existing_pending, existing_all, set())
+    assert act == "capture"
+    # 已抓过的审批中单据：停止翻页
+    act, _ = decide_scan_action("100", "审批中", existing_pending, existing_all, set())
+    assert act == "stop"
+    # 本次已抓过的循环回绕：停止
+    act, _ = decide_scan_action("101", "审批中", existing_pending, existing_all, {"101"})
+    assert act == "stop"
+    # 库里有、但当前变成已通过/驳回的：顺路更新库中状态而不重抓附件，也不提前终止
+    act, _ = decide_scan_action("300", "已通过", existing_pending, existing_all, set())
+    assert act == "sync_status"

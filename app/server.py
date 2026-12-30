@@ -229,6 +229,63 @@ def _enrich_evidence_img(ev: dict) -> dict:
     return ev
 
 
+def _amount_brief(results) -> dict:
+    """左侧列表用的金额核对摘要：状态 + 差额 + 申请/票据金额。"""
+    am = next((r for r in results if r["rule_id"] == "AMOUNT_MATCH"), None) if results and isinstance(results[0], dict) else next((r for r in results if r.rule_id == "AMOUNT_MATCH"), None)
+    if not am:
+        return {"amount_status": "PENDING", "amount_diff": "", "amount_receipt_sum": ""}
+    get = (lambda k: am.get(k)) if isinstance(am, dict) else (lambda k: getattr(am, k))
+    try:
+        comp = json.loads(get("comparison_json") or "{}")
+    except Exception:
+        comp = {}
+    return {
+        "amount_status": get("status"),
+        "amount_diff": comp.get("diff", ""),
+        "amount_form": comp.get("form_amount") or comp.get("budget_amount") or "",
+        "amount_receipt_sum": comp.get("receipt_sum") or comp.get("quote_amount") or comp.get("payment_amount") or "",
+    }
+
+
+def _receipt_items_from_fields(ex_fields, nodes, biz_doc_ids) -> list[dict]:
+    """与 AmountMatchRule 相同的去重口径汇总票据明细，保证历史已审单据也能看到差额构成。"""
+    from audit.normalize import fmt_money, parse_money
+
+    node_map = {n.id: n for n in nodes}
+    by_doc: dict[str, list] = {}
+    inv_fields = []
+    for f in ex_fields:
+        if f.document_id not in biz_doc_ids:
+            continue
+        by_doc.setdefault(f.document_id, []).append(f)
+        if f.field_name == "invoice_total":
+            inv_fields.append(f)
+    by_key = {}
+    for f in inv_fields:
+        dfs = by_doc.get(f.document_id, [])
+        no_f = next((x for x in dfs if x.field_name == "invoice_no"), None)
+        node = node_map.get(f.file_node_id)
+        node_sha = node.sha256 if node and node.sha256 else ""
+        key = no_f.normalized_value if no_f and no_f.normalized_value else (f"sha:{node_sha}" if node_sha else f"doc:{f.document_id}")
+        val = parse_money(f.normalized_value)
+        if val is not None and (key not in by_key or f.confidence > by_key[key][0].confidence):
+            by_key[key] = (f, val)
+    items = []
+    for f, val in sorted(by_key.values(), key=lambda kv: kv[1], reverse=True):
+        node = node_map.get(f.file_node_id)
+        rel = node.relative_path if node else ""
+        no_f = next((x for x in by_doc.get(f.document_id, []) if x.field_name == "invoice_no"), None)
+        short_name = (rel.split("!/")[-1] if rel else "").replace("\\", "/").split("/")[-1] or f.document_id
+        items.append({
+            "name": short_name,
+            "amount": fmt_money(val),
+            "invoice_no": (no_f.normalized_value or "") if no_f else "",
+            "file_node_id": f.file_node_id,
+            "document_id": f.document_id,
+        })
+    return items
+
+
 def collect_approval_detail(ctx: AppContext, approval_id: str) -> dict | None:
     with ctx.Session() as s:
         a = s.get(Approval, approval_id)
@@ -250,10 +307,18 @@ def collect_approval_detail(ctx: AppContext, approval_id: str) -> dict | None:
         for e in evs:
             ev_by_r.setdefault(e.audit_result_id, []).append(_row_dict(e))
         out_results = []
+        archive_doc_ids = {
+            d.id for d in docs
+            if (node_map[d.file_node_id].relative_path if d.file_node_id in node_map else "")
+            and any(k in node_map[d.file_node_id].relative_path for k in ("官方导出审批单", "审批单详情", "审批单详情截图", "控件树原文"))
+        }
+        biz_doc_ids = {d.id for d in docs if d.id not in archive_doc_ids}
         for r in results:
             d = _row_dict(r)
             d["comparison"] = json.loads(r.comparison_json or "{}")
             d["evidence"] = [_enrich_evidence_img(e) for e in ev_by_r.get(r.id, [])]
+            if r.rule_id == "AMOUNT_MATCH" and not d["comparison"].get("receipt_items"):
+                d["comparison"]["receipt_items"] = _receipt_items_from_fields(ex_fields, nodes, biz_doc_ids)
             out_results.append(d)
 
         tree_sorted = sorted(nodes, key=lambda n: (n.root_attachment_id, n.depth, n.relative_path))
@@ -333,6 +398,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if web_asset:
+            self.send_header("Cache-Control", "no-store")
         if download_name or force_download:
             from urllib.parse import quote
 
@@ -509,13 +576,13 @@ class Handler(BaseHTTPRequestHandler):
     def _api_bootstrap(self):
         with CTX.Session() as s:
             latest = s.scalar(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(1))
-        ocr_cfg = CTX.cfg.get("ocr", {})
-        tess_bin = resolve_tesseract_bin(CTX.cfg)
         poppler_bin = resolve_pdftoppm_bin(CTX.cfg)
-        tessdata_dir = Path(resolve_tessdata_dir(ocr_cfg, tess_bin, CTX.cfg["app"]["data_dir"]))
-        tesseract_ok = Path(tess_bin).is_file() or shutil.which("tesseract") is not None
+        rapid_ok = True
+        try:
+            import rapidocr_onnxruntime  # noqa: F401
+        except Exception:
+            rapid_ok = False
         pdftoppm_ok = Path(poppler_bin).is_file() or shutil.which("pdftoppm") is not None
-        chi_sim_ok = valid_traineddata(tessdata_dir / "chi_sim.traineddata")
         plat = platform_name()
         if plat == "Windows":
             from adapters.wecom_win.win_bridge import is_wecom_installed
@@ -529,10 +596,8 @@ class Handler(BaseHTTPRequestHandler):
                 "latest_run_id": latest.run_id if latest else "",
                 "mock_count": len(CTX.catalog),
                 "doctor": {
-                    "tesseract_ok": tesseract_ok,
-                    "chi_sim_ok": chi_sim_ok,
+                    "rapidocr_ok": rapid_ok,
                     "pdftoppm_ok": pdftoppm_ok,
-                    "tesseract_bin": tess_bin,
                     "pdftoppm_bin": poppler_bin,
                     "data_dir": CTX.cfg["app"]["data_dir"],
                     "project_root": str(PROJECT_ROOT),
@@ -603,11 +668,22 @@ class Handler(BaseHTTPRequestHandler):
         run_id = q.get("run_id", "")
         filt = q.get("filter", "all")
         search = q.get("q", "").strip().lower()
+        pending_only = q.get("pending_only", "") == "1"
         with CTX.Session() as s:
             if not run_id:
                 latest = s.scalar(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(1))
                 run_id = latest.run_id if latest else ""
-            aps = list(s.scalars(select(Approval).where(Approval.run_id == run_id).order_by(Approval.external_approval_id)).all()) if run_id else []
+            if pending_only:
+                # 跨批次汇总所有仍处于「审批中」的真实审批单（只展示待办，排除已通过/已驳回）
+                aps = list(
+                    s.scalars(
+                        select(Approval)
+                        .where(Approval.source_app == "wecom_win_live", Approval.status == "审批中")
+                        .order_by(Approval.external_approval_id.desc())
+                    ).all()
+                )
+            else:
+                aps = list(s.scalars(select(Approval).where(Approval.run_id == run_id).order_by(Approval.external_approval_id)).all()) if run_id else []
             pks = [a.id for a in aps]
             results = list(s.scalars(select(AuditResult).where(AuditResult.approval_id.in_(pks))).all()) if pks else []
             atts = list(s.scalars(select(Attachment).where(Attachment.approval_id.in_(pks))).all()) if pks else []
@@ -647,6 +723,7 @@ class Handler(BaseHTTPRequestHandler):
                         "exception_count": mm,
                         "review_count": rv,
                         "security_count": sec,
+                        **_amount_brief(rs),
                         "attachment_count": sum(1 for x in atts if x.approval_id == a.id),
                     }
                 )
@@ -1043,9 +1120,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _run_form_ocr(self, image_path: str) -> dict:
         from adapters.wecom_mac.mac_bridge import extract_form_hints_from_text
-        from ingestion.ocr import TesseractOCR
+        from ingestion.ocr import HybridOCR
 
-        ocr = TesseractOCR(CTX.cfg)
+        ocr = HybridOCR(CTX.cfg)
         blocks, mean_conf = ocr.recognize(image_path)
         text = "\n".join(b["text"] for b in blocks)
         return {

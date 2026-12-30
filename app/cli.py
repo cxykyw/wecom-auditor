@@ -55,26 +55,20 @@ def main():
 def doctor(cfg: dict):
     from adapters.wecom_mac.mac_bridge import APP_PATH
     from core.config import ensure_data_dirs
-    from core.platform_tools import (
-        platform_name,
-        resolve_pdftoppm_bin,
-        resolve_tessdata_dir,
-        resolve_tesseract_bin,
-        valid_traineddata,
-    )
+    from core.platform_tools import platform_name, resolve_pdftoppm_bin
 
     dirs = ensure_data_dirs(cfg)
-    ocr = cfg.get("ocr", {})
-    tess_bin = resolve_tesseract_bin(cfg)
     pdftoppm_bin = resolve_pdftoppm_bin(cfg)
-    tessdata_dir = Path(resolve_tessdata_dir(ocr, tess_bin, cfg.get("app", {}).get("data_dir")))
     plat = platform_name()
-    tesseract_ok = Path(tess_bin).is_file() or shutil.which("tesseract") is not None
     pdftoppm_ok = Path(pdftoppm_bin).is_file() or shutil.which("pdftoppm") is not None
+    rapid_ok = True
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+    except Exception:
+        rapid_ok = False
     checks = [
         ("Python", sys.version.split()[0], sys.version_info >= (3, 11)),
-        ("Tesseract OCR", tess_bin, tesseract_ok),
-        ("中文 OCR 模型 chi_sim", str(tessdata_dir / "chi_sim.traineddata"), valid_traineddata(tessdata_dir / "chi_sim.traineddata")),
+        ("RapidOCR 离线识别引擎", "内置 PP-OCRv4 模型", rapid_ok),
         ("PDF 渲染器 pdftoppm", pdftoppm_bin, pdftoppm_ok),
         ("数据目录可写", str(dirs["root"]), dirs["root"].exists()),
     ]

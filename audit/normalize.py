@@ -10,6 +10,9 @@ def parse_money(value: Any) -> Decimal | None:
     if value is None:
         return None
     s = str(value).replace(",", "").replace("¥", "").replace("￥", "").strip()
+    # 防止 Excel 公式（如 =SUM(F3:F6)）里的数字被误当成金额
+    if s.startswith("=") or ("(" in s and ")" in s and re.search(r"[A-Z]+\d+:", s)):
+        return None
     m = re.search(r"-?\d+(?:\.\d+)?", s)
     if not m:
         return None
@@ -44,7 +47,7 @@ def normalize_date(raw: str) -> str:
     return ""
 
 
-MONEY_TAIL = r"[:：]?[¥￥]?([0-9][0-9,]*\.\d{1,2})"
+MONEY_TAIL = r"[:：]?\s*(?:[（(]\s*小写\s*[）)])?\s*[¥￥]?\s*([0-9][0-9,]*\.\d{1,2})"
 
 
 def extract_candidates_from_blocks(
@@ -89,7 +92,7 @@ def extract_candidates_from_blocks(
             norm = normalize_date(m.group(1))
             add("invoice_date", m.group(1), norm or m.group(1), conf, block, loc)
 
-        m = re.search(r"价税合计[^¥￥\d]{0,14}" + MONEY_TAIL, compact)
+        m = re.search(r"价税合计[^¥￥\d]{0,30}" + MONEY_TAIL, compact)
         if m:
             norm = fmt_money(parse_money(m.group(1)))
             add("invoice_total", m.group(1), norm, conf, block, loc)
@@ -105,7 +108,7 @@ def extract_candidates_from_blocks(
             add("form_amount_ref", m.group(1), norm, conf, block, loc)
 
         m = re.search(r"(?:购买方名称|购方名称|购买方)[:：]?([^\s:：]{4,60})", compact)
-        if m and not any(k in m.group(1) for k in ("统一社会信用", "纳税人识别", "价税合计")):
+        if m and not any(k in m.group(1) for k in ("统一社会信用", "纳税人识别", "价税合计", "销售方", "购买方", "地址", "电话", "信息")):
             title = m.group(1)
             add("buyer_title", title, title, conf, block, loc)
 
@@ -221,6 +224,15 @@ def supplement_invoice_candidates(
                         break
         if buyer and buyer_block is not None:
             add("buyer_title", buyer, buyer, buyer_block)
+
+    # 跨行场景兜底：「价税合计」标签与「（小写）¥xxx」不在同一行时，在全文拼接文本里直接提取小写金额
+    if not present("invoice_total"):
+        m_x = re.search(r"价税合计.{0,40}?" + MONEY_TAIL, joined)
+        if m_x:
+            val = parse_money(m_x.group(1))
+            if val is not None and val > 0:
+                b = block_for(m_x.group(1)) or clean[0][0]
+                add("invoice_total", m_x.group(1), fmt_money(val), b, conf=float(b.get("confidence", 1.0)))
 
     has_invoice_no = present("invoice_no") or bool(inv_no_m)
     if not present("invoice_total") and has_invoice_no:

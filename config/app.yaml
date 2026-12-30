@@ -28,11 +28,10 @@ ingestion:
   execute_macros: false
 
 ocr:
-  provider: tesseract_local
-  tesseract_bin: tesseract
+  provider: rapid_ocr
+  backend: rapid
+  vision_fallback: true
   pdftoppm_bin: pdftoppm
-  tessdata_dir: ./vendor/tessdata
-  languages: chi_sim+eng
   low_confidence_threshold: 0.72
   min_pdf_text_chars: 12
   timeout_sec: 90

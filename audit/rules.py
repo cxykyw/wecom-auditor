@@ -46,9 +46,18 @@ class AuditContext:
         self.docs = list(session.scalars(select(ExtractedDocument).where(ExtractedDocument.approval_id == approval.id)).all())
         self.by_doc: dict[str, list[ExtractedField]] = defaultdict(list)
         self.by_name: dict[str, list[ExtractedField]] = defaultdict(list)
-        for f in self.fields:
+        self.archive_doc_ids = {d.id for d in self.docs if self.is_archive_label(self.node_map[d.file_node_id].relative_path if d.file_node_id in self.node_map else "")}
+        self.biz_fields = [f for f in self.fields if f.document_id not in self.archive_doc_ids]
+        for f in self.biz_fields:
             self.by_doc[f.document_id].append(f)
             self.by_name[f.field_name].append(f)
+
+    @staticmethod
+    def is_archive_label(label: str) -> bool:
+        return any(k in (label or "") for k in ("官方导出审批单", "审批单详情", "审批单详情截图", "控件树原文"))
+
+    def biz_fields_of_name(self, ctx, name: str) -> list[ExtractedField]:
+        return [f for f in self.biz_fields if f.field_name == name]
 
     def evidence_from_fields(self, fields: list[ExtractedField], limit: int = 12) -> list[dict]:
         out = []
@@ -164,36 +173,88 @@ class AmountMatchRule:
         if form_amt is None:
             return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", "表单金额为空或不可解析，无法比较")]
 
+        # ctx.by_name 已排除官方导出表单与审批详情截图（留档材料只展示、不参与票据计算）
         inv_fields = ctx.by_name.get("invoice_total", [])
         if kind == "费用报销":
-            # 同一发票号码只计一次可报销金额，避免同票重复上传虚增合计。
+            # 1) 同一发票号码只计一次；无发票号的票据按文件 SHA-256 / 文档去重，避免同一张票重复加总
             by_doc_no = {}
             for f in inv_fields:
                 doc_fields = ctx.by_doc.get(f.document_id, [])
                 no_f = next((x for x in doc_fields if x.field_name == "invoice_no"), None)
-                key = no_f.normalized_value if no_f and no_f.normalized_value else f"doc:{f.document_id}"
+                node = ctx.node_map.get(f.file_node_id)
+                node_sha = node.sha256 if node and node.sha256 else ""
+                key = no_f.normalized_value if no_f and no_f.normalized_value else (f"sha:{node_sha}" if node_sha else f"doc:{f.document_id}")
                 val = parse_money(f.normalized_value)
                 if val is not None and (key not in by_doc_no or f.confidence > by_doc_no[key][0].confidence):
                     by_doc_no[key] = (f, val)
+
+            # 2) 统计「识别出发票号、但未识别到价税合计」的非归档票据数量：漏金额不能被误判成员工差额异常
+            no_with_total = set()
+            for f in inv_fields:
+                doc_fields = ctx.by_doc.get(f.document_id, [])
+                no_f = next((x for x in doc_fields if x.field_name == "invoice_no"), None)
+                if no_f and no_f.normalized_value:
+                    no_with_total.add(no_f.normalized_value)
+            missing_amt_nos: set[str] = set()
+            missing_amt_docs: set[str] = set()
+            for f in ctx.biz_fields_of_name(ctx, "invoice_no"):
+                if not f.normalized_value:
+                    continue
+                doc_fields = ctx.by_doc.get(f.document_id, [])
+                if not any(x.field_name == "invoice_total" for x in doc_fields):
+                    missing_amt_nos.add(f.normalized_value)
+                    missing_amt_docs.add(f.document_id)
+            missing_amt_count = len(missing_amt_docs)
+
+            detail_totals = ctx.by_name.get("detail_sheet_total", [])
+            sheet_total_val = parse_money(detail_totals[0].normalized_value) if detail_totals else None
+
             if not by_doc_no:
-                return [
-                    Finding(
-                        self.rule_id,
-                        ver,
-                        "amount",
-                        "REVIEW",
-                        "MEDIUM",
-                        f"未从附件中识别到价税合计金额，申请金额 ¥{fmt_money(form_amt)} 暂无法与票据比对",
-                        {"form_amount": fmt_money(form_amt)},
-                    )
-                ]
+                msg = f"未从附件中识别到价税合计金额，申请金额 ¥{fmt_money(form_amt)} 暂无法与票据比对"
+                comp = {"form_amount": fmt_money(form_amt)}
+                if sheet_total_val is not None:
+                    sdiff = (form_amt - sheet_total_val).quantize(Decimal("0.01"))
+                    comp.update({"detail_sheet_total": fmt_money(sheet_total_val), "sheet_diff": fmt_money(sdiff)})
+                    if abs(sdiff) <= tol:
+                        return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 与报销明细表合计 ¥{fmt_money(sheet_total_val)} 一致，但未识别到发票价税合计，需人工核对发票", comp)]
+                    msg += f"；报销明细表合计 ¥{fmt_money(sheet_total_val)} 与申请金额差额 ¥{fmt_money(sdiff)}"
+                    comp["missing_amount_invoice_count"] = missing_amt_count
+                return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", msg, comp)]
+
             supported = sum((v for _, v in by_doc_no.values()), Decimal("0.00"))
             diff = (form_amt - supported).quantize(Decimal("0.01"))
             ev = ctx.evidence_from_fields([x[0] for x in by_doc_no.values()])
-            comp = {"form_amount": fmt_money(form_amt), "receipt_sum": fmt_money(supported), "diff": fmt_money(diff), "currency": ctx.approval.currency, "tolerance": str(tol)}
+            receipt_items = []
+            for f, val in sorted(by_doc_no.values(), key=lambda kv: kv[1], reverse=True):
+                node = ctx.node_map.get(f.file_node_id)
+                rel = node.relative_path if node else ""
+                doc_fields = ctx.by_doc.get(f.document_id, [])
+                no_f = next((x for x in doc_fields if x.field_name == "invoice_no"), None)
+                short_name = (rel.split("!/")[-1] if rel else "").replace("\\", "/").split("/")[-1] or f.document_id
+                receipt_items.append(
+                    {
+                        "name": short_name,
+                        "amount": fmt_money(val),
+                        "invoice_no": (no_f.normalized_value or "") if no_f else "",
+                    }
+                )
+            comp = {
+                "form_amount": fmt_money(form_amt),
+                "receipt_sum": fmt_money(supported),
+                "diff": fmt_money(diff),
+                "currency": ctx.approval.currency,
+                "tolerance": str(tol),
+                "missing_amount_invoice_count": missing_amt_count,
+                "receipt_items": receipt_items,
+            }
+            if sheet_total_val is not None:
+                comp["detail_sheet_total"] = fmt_money(sheet_total_val)
             if abs(diff) <= tol:
                 return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与去重后票据合计 ¥{fmt_money(supported)} 一致", comp, ev)]
             if diff > 0:
+                if missing_amt_count > 0:
+                    ev_m = ctx.evidence_from_fields(ctx.biz_fields_of_name(ctx, "invoice_no"))
+                    return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"已识别票据合计 ¥{fmt_money(supported)}，另有 {missing_amt_count} 份票据未识别到价税合计，暂不判定金额差额（差额 ¥{fmt_money(diff)} 待补识后核对）", comp, ev + ev_m[:3])]
                 return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 超出可识别票据合计 ¥{fmt_money(supported)}，差额 ¥{fmt_money(diff)}", comp, ev)]
             return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 小于票据合计 ¥{fmt_money(supported)}，可能属于部分报销，请确认口径", comp, ev)]
 
@@ -247,7 +308,7 @@ class InvoiceFieldsRule:
         rc = ctx.rules_cfg[self.rule_id]
         ver = str(rc.get("version", "1.0.0"))
         thr = float(rc.get("low_confidence_threshold", ctx.low_conf))
-        invoice_doc_ids = sorted({f.document_id for f in ctx.fields if f.field_name in {"invoice_total", "invoice_no"}})
+        invoice_doc_ids = sorted({f.document_id for f in ctx.biz_fields if f.field_name in {"invoice_total", "invoice_no"}})
         if not invoice_doc_ids:
             return [Finding(self.rule_id, ver, "summary", "NOT_APPLICABLE", "INFO", "未识别出发票类文档，跳过发票要素核验")]
 
@@ -263,6 +324,9 @@ class InvoiceFieldsRule:
                     problems.append(f"缺少{label}")
                 elif cand.confidence < thr:
                     low_fields.append((label, cand.confidence))
+            total_f = next((f for f in dfs if f.field_name == "invoice_total"), None)
+            if total_f is None or not total_f.normalized_value:
+                problems.append("未识别到价税合计金额")
             ev_fields = [f for f in dfs if f.field_name in {"invoice_no", "invoice_date", "buyer_title", "invoice_total"}]
             n = next((n for n in ctx.nodes if n.id == (dfs[0].file_node_id if dfs else "")), None)
             label_path = n.relative_path if n else did
@@ -344,7 +408,7 @@ class DuplicateVoucherRule:
         inv_fields = ctx.by_name.get("invoice_no", [])
         cur_nos = sorted({f.normalized_value for f in inv_fields if f.normalized_value})
         if cur_nos:
-            others = list(
+            raw_others = list(
                 ctx.s.scalars(
                     select(ExtractedField).where(
                         ExtractedField.field_name == "invoice_no",
@@ -353,6 +417,9 @@ class DuplicateVoucherRule:
                     )
                 ).all()
             )
+            other_node_ids = {f.file_node_id for f in raw_others}
+            other_nodes = {n.id: n.relative_path for n in ctx.s.scalars(select(FileNode).where(FileNode.id.in_(list(other_node_ids)))).all()} if other_node_ids else {}
+            others = [f for f in raw_others if not ctx.is_archive_label(other_nodes.get(f.file_node_id, ""))]
             by_no: dict[str, list[ExtractedField]] = defaultdict(list)
             for f in others:
                 by_no[f.normalized_value].append(f)
@@ -415,17 +482,28 @@ class CrossFileAmountRule:
 
         if kind == "费用报销":
             refs = ctx.by_name.get("form_amount_ref", [])
-            if not refs:
-                return [Finding(self.rule_id, ver, "cross", "NOT_APPLICABLE", "INFO", "无 Word 报销说明金额可供跨文件比对")]
+            detail_totals = ctx.by_name.get("detail_sheet_total", [])
             form_amt = ctx.form_amount()
-            rf = refs[0]
-            rv = parse_money(rf.normalized_value)
-            diff = abs((form_amt or Decimal(0)) - (rv or Decimal(0)))
-            comp = {"approval_amount": fmt_money(form_amt), "doc_stated_amount": fmt_money(rv), "diff": fmt_money(diff)}
-            ev = ctx.evidence_from_fields([rf])
-            if diff <= tol:
-                return [Finding(self.rule_id, ver, "cross", "PASS", "INFO", f"报销说明金额 ¥{fmt_money(rv)} 与审批表单金额一致", comp, ev)]
-            return [Finding(self.rule_id, ver, "cross", "MISMATCH", "MEDIUM", f"报销说明中的金额 ¥{fmt_money(rv)} 与审批表单 ¥{fmt_money(form_amt)} 不一致", comp, ev)]
+            if refs:
+                rf = refs[0]
+                rv = parse_money(rf.normalized_value)
+                diff = abs((form_amt or Decimal(0)) - (rv or Decimal(0)))
+                comp = {"approval_amount": fmt_money(form_amt), "doc_stated_amount": fmt_money(rv), "diff": fmt_money(diff)}
+                ev = ctx.evidence_from_fields([rf])
+                if diff <= tol:
+                    return [Finding(self.rule_id, ver, "cross", "PASS", "INFO", f"报销说明金额 ¥{fmt_money(rv)} 与审批表单金额一致", comp, ev)]
+                return [Finding(self.rule_id, ver, "cross", "MISMATCH", "MEDIUM", f"报销说明中的金额 ¥{fmt_money(rv)} 与审批表单 ¥{fmt_money(form_amt)} 不一致", comp, ev)]
+            if detail_totals:
+                tf = detail_totals[0]
+                tv = parse_money(tf.normalized_value)
+                if tv is not None:
+                    diff = abs((form_amt or Decimal(0)) - tv)
+                    comp = {"approval_amount": fmt_money(form_amt), "detail_sheet_total": fmt_money(tv), "diff": fmt_money(diff)}
+                    ev = ctx.evidence_from_fields([tf])
+                    if diff <= tol:
+                        return [Finding(self.rule_id, ver, "cross", "PASS", "INFO", f"报销明细表合计 ¥{fmt_money(tv)} 与审批表单金额 ¥{fmt_money(form_amt)} 一致", comp, ev)]
+                    return [Finding(self.rule_id, ver, "cross", "REVIEW", "MEDIUM", f"报销明细表合计 ¥{fmt_money(tv)} 与审批表单金额 ¥{fmt_money(form_amt)} 差额 ¥{fmt_money(diff)}（明细表可能仅为部分费用清单或多段小计），请人工确认口径", comp, ev)]
+            return [Finding(self.rule_id, ver, "cross", "NOT_APPLICABLE", "INFO", "无报销明细表合计或 Word 报销说明金额可供跨文件比对")]
 
         return [Finding(self.rule_id, ver, "cross", "NOT_APPLICABLE", "INFO", "当前审批类型无跨文件金额比对规则")]
 

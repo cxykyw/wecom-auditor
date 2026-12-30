@@ -103,6 +103,40 @@ def test_cleanup_single_approval_keeps_others(tmp_path):
     assert (data_root / "database" / "auditor.db").exists()
 
 
+def test_cleanup_also_removes_preexisting_orphan_runs_and_ai_cache(tmp_path):
+    """清理单据时，顺带清掉历史遗留的空批次壳记录、孤儿 task_steps、以及清理期间写入的孤儿 AI 缓存 JSON。"""
+    data_root = tmp_path / "data"
+    Session = get_session_factory(data_root / "database" / "auditor.db")
+    # 建两个历史空批次（没有任何审批单引用）
+    with Session() as s:
+        s.add(TaskRun(run_id="run_old_empty_1", started_at="2026-12-29T08:00:00+08:00", status="COMPLETED", source_adapter="wecom_win_live"))
+        s.add(TaskRun(run_id="run_old_empty_2", started_at="2026-12-29T09:00:00+08:00", status="COMPLETED", source_adapter="mock_wecom"))
+        s.add(TaskStep(run_id="run_old_empty_1", approval_id="", step_name="CONNECT", status="OK"))
+        s.add(SystemEvent(event_id="ev_old_1", run_id="run_old_empty_1", event_type="RPA", message="x"))
+        s.commit()
+    rep = data_root / "reports" / "2026-12-29" / "run_old_empty_1"
+    rep.mkdir(parents=True)
+    (rep / "approval_audit.xlsx").write_bytes(b"xlsx")
+
+    _make_approval_graph(Session, data_root, "app_keep", "K001", "run_k", "wecom_win_live")
+    _make_approval_graph(Session, data_root, "app_del", "D001", "run_d", "wecom_win_live")
+
+    execute_cleanup(Session, data_root, approval_ids=["app_del"])
+
+    with Session() as s:
+        assert s.get(TaskRun, "run_old_empty_1") is None
+        assert s.get(TaskRun, "run_old_empty_2") is None
+        assert s.get(SystemEvent, "ev_old_1") is None
+        assert s.get(Approval, "app_keep") is not None  # 未选中的单据保留
+    assert not (data_root / "reports" / "2026-12-29" / "run_old_empty_1").exists()
+
+    # 模拟清理后后台又写入了一个已删单据的孤儿 AI JSON
+    orphan_json = data_root / "ai_reviews" / "app_deleted_later.json"
+    orphan_json.write_text('{"summary":"ghost"}', encoding="utf-8")
+    execute_cleanup(Session, data_root, approval_ids=[])
+    assert not orphan_json.exists()
+
+
 def test_cleanup_by_run_deletes_orphaned_batch(tmp_path):
     data_root = tmp_path / "data"
     Session = get_session_factory(data_root / "database" / "auditor.db")

@@ -7,6 +7,7 @@ python-docx==1.2.0
 python-pptx==1.0.2
 reportlab==5.2.0
 Pillow==13.0.0
+rapidocr-onnxruntime>=1.4,<2.0
 
 # macOS 只读窗口/辅助功能诊断（非 Mac 平台忽略）
 pyobjc-framework-Quartz==13.1; sys_platform == "darwin"

@@ -34,11 +34,6 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     if not data_dir.is_absolute():
         data_dir = PROJECT_ROOT / data_dir
     cfg.setdefault("app", {})["data_dir"] = str(data_dir.resolve())
-    ocr = cfg.setdefault("ocr", {})
-    td = Path(ocr.get("tessdata_dir", "./vendor/tessdata"))
-    if not td.is_absolute():
-        td = PROJECT_ROOT / td
-    ocr["tessdata_dir"] = str(td.resolve())
     return cfg
 
 

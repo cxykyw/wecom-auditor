@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VENV_PY = ROOT / ".venv" / "Scripts" / "python.exe"
+RUNTIME_PY = ROOT / "runtime" / "python.exe"
 
 
 def say(msg: str = ""):
@@ -51,7 +52,7 @@ def stop_project_servers(port: int):
 
 
 def ensure_venv():
-    if VENV_PY.is_file():
+    if VENV_PY.is_file() or RUNTIME_PY.is_file():
         return
     say("[1/4] 第一次运行，正在创建 Python 虚拟环境（只需这一次）…")
     if not (ROOT / ".venv").exists():
@@ -62,6 +63,8 @@ def ensure_venv():
 
 
 def ensure_deps():
+    if RUNTIME_PY.is_file():
+        return
     py = str(VENV_PY if VENV_PY.is_file() else sys.executable)
     check = "import sqlalchemy, docx, pptx, reportlab, PIL, yaml, openpyxl, pypdf"
     if sys.platform == "win32":
@@ -103,7 +106,7 @@ def main():
     ensure_deps()
     say("[2/4] 依赖包检查通过")
 
-    py = str(VENV_PY if VENV_PY.is_file() else sys.executable)
+    py = str(RUNTIME_PY if RUNTIME_PY.is_file() else (VENV_PY if VENV_PY.is_file() else sys.executable))
     say("[3/4] 正在启动本地服务…")
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONPATH=str(ROOT))
     proc = subprocess.Popen(

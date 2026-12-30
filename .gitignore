@@ -1,4 +1,6 @@
 .venv/
+runtime/
+release/
 data/
 logs/
 reference/

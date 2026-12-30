@@ -7,7 +7,7 @@ import pytest
 
 from ingestion.archive import ZipSecurityError, expand_zip_safely
 from ingestion.files import detect_type, expected_type_matches, sha256_file
-from ingestion.ocr import TesseractOCR
+from ingestion.ocr import RapidOCRLocal
 from audit.normalize import extract_candidates_from_blocks, normalize_date, normalize_invoice_no, parse_money
 from core.config import load_config
 
@@ -56,7 +56,7 @@ def test_local_ocr_invoice_fields():
     png = Path("data_test_ocr_invoice.png")
     try:
         make_invoice_png(png, invoice_no="24312000000999888777", date_cn="2026年12月18日", total="2580.00")
-        blocks, mean_conf = TesseractOCR(load_config()).recognize(str(png.resolve()))
+        blocks, mean_conf = RapidOCRLocal(load_config()).recognize(str(png.resolve()))
         cands = extract_candidates_from_blocks(blocks, locator_prefix="测试图片")
         values = {(c["field_name"], c["normalized_value"]) for c in cands}
         assert ("invoice_no", "24312000000999888777") in values

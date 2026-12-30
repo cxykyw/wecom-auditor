@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from pptx import Presentation
 from pypdf import PdfReader
 
-from audit.normalize import extract_candidates_from_blocks, fmt_money, parse_money, supplement_invoice_candidates
+from audit.normalize import extract_candidates_from_blocks, fmt_money, normalize_invoice_no, parse_money, supplement_invoice_candidates
 from core.platform_tools import resolve_pdftoppm_bin
 from ingestion.files import sha256_file
 
@@ -131,12 +131,16 @@ def _docx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
 
 
 def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
+    # 同时读取公式文本与缓存的计算值（WPS/Excel 保存过公式缓存时 data_only=True 可拿到正确结果）
+    wb_val = load_workbook(str(path), data_only=True, read_only=False)
     wb = load_workbook(str(path), data_only=False, read_only=False)
     pages, media = [], []
     for si, ws in enumerate(wb.worksheets):
+        ws_v = wb_val[ws.title]
         blocks, rows = [], []
         numeric_cols: dict[int, list] = {}
         headers: dict[int, str] = {}
+        formula_totals: list[tuple[str, float]] = []
         for r_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
             vals = []
             for c_idx, cell in enumerate(row, start=1):
@@ -151,21 +155,52 @@ def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
                     "bbox": [],
                     "locator": f"工作表「{ws.title}」单元格 {coord}",
                 })
-                if r_idx == 1 and isinstance(v, str):
-                    headers[c_idx] = v
+                # 表头可能在第 1~3 行（有标题合并行时）
+                if r_idx <= 4 and isinstance(v, str):
+                    for kw in ("金额", "小计", "价税合计", "合计"):
+                        if kw in v and c_idx not in headers:
+                            headers[c_idx] = kw
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    numeric_cols.setdefault(c_idx, []).append(v)
+                    numeric_cols.setdefault(c_idx, []).append((r_idx, float(v)))
+                elif isinstance(v, str) and v.upper().startswith("=SUM("):
+                    cached = ws_v.cell(r_idx, c_idx).value
+                    if isinstance(cached, (int, float)) and not isinstance(cached, bool):
+                        # 只收集所在行或左邻标签带“合计/总计”语义的 SUM 公式，排除中间小计重复加总
+                        row_labels = " ".join(str(c.value or "") for c in ws[r_idx])
+                        if "合计" in row_labels or "总计" in row_labels:
+                            formula_totals.append((coord, float(cached)))
             rows.append(["" if v is None else str(v) for v in vals])
-        # 对“金额/小计/价税合计”列做只读汇总，供跨文件核对参考。
-        for c_idx, vals in numeric_cols.items():
-            h = headers.get(c_idx, "")
-            if any(k in h for k in ("金额", "小计", "价税合计")) and vals and r_idx_count(ws) > 2:
-                total = sum(parse_money(str(x)) or 0 for x in vals[:-1]) if vals else 0
+
+        if formula_totals:
+            # 有明确分段合计公式：取各分段合计之和（排除完全为 0 的空模板分段不影响总和）
+            sheet_total = sum(v for _, v in formula_totals)
+            cells_desc = ",".join(f"{coord}" for coord, _ in formula_totals)
+            blocks.append({
+                "text": f"明细表合计金额：{fmt_money(parse_money(str(sheet_total)))}（合计公式单元格 {cells_desc}）",
+                "confidence": 0.98,
+                "bbox": [],
+                "locator": f"工作表「{ws.title}」合计公式汇总",
+                "_derived_sum": True,
+            })
+        else:
+            # 无 SUM 公式时回退到金额列求和（只取数值最多的那个金额列，避免多列口径混乱）
+            best_col = None
+            best_vals: list[float] = []
+            for c_idx, row_vals in numeric_cols.items():
+                h = headers.get(c_idx, "")
+                if not any(k in h for k in ("金额", "小计", "价税合计")):
+                    continue
+                vals = [v for r_i, v in row_vals if not _row_has_total_label(ws, r_i)]
+                if len(vals) > len(best_vals):
+                    best_vals = vals
+                    best_col = h
+            if best_vals:
+                total = sum(parse_money(str(x)) or 0 for x in best_vals)
                 blocks.append({
-                    "text": f"{h}合计金额：{fmt_money(parse_money(str(total)))}",
-                    "confidence": 0.98,
+                    "text": f"{best_col}合计金额：{fmt_money(parse_money(str(total)))}",
+                    "confidence": 0.9,
                     "bbox": [],
-                    "locator": f"工作表「{ws.title}」{h}列求和参考",
+                    "locator": f"工作表「{ws.title}」{best_col}列数值求和",
                     "_derived_sum": True,
                 })
         pages.append({"page_index": si, "label": f"工作表 {ws.title}", "text_blocks": blocks, "tables": [{"index": si, "rows": rows}]})
@@ -175,6 +210,13 @@ def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
 
 def r_idx_count(ws) -> int:
     return int(ws.max_row or 0)
+
+
+def _row_has_total_label(ws, r_idx: int) -> bool:
+    for c in ws[r_idx]:
+        if isinstance(c.value, str) and ("合计" in c.value or "总计" in c.value) and len(c.value.strip()) <= 10:
+            return True
+    return False
 
 
 def _pptx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
@@ -279,10 +321,12 @@ def parse_file_to_ir(
     candidates = [c for c in candidates if not (c["field_name"] == "quote_total" and "列求和参考" in c["source_locator"])]
     for p in pages:
         for b in p["text_blocks"]:
-            if b.pop("_derived_sum", False):
+            if b.get("_derived_sum"):
+                b.pop("_derived_sum", None)
+                is_sheet_detail = "明细表合计" in b["text"] or any(k in path.name for k in ("明细", "报销", "费用清单"))
                 candidates.append(
                     {
-                        "field_name": "table_sum",
+                        "field_name": "detail_sheet_total" if is_sheet_detail else "table_sum",
                         "raw_value": b["text"],
                         "normalized_value": fmt_money(parse_money(b["text"])),
                         "confidence": b["confidence"],
@@ -295,6 +339,58 @@ def parse_file_to_ir(
     all_blocks = [b for p in pages for b in p["text_blocks"]]
     candidates.extend(supplement_invoice_candidates(all_blocks, candidates, filename=path.name))
     from audit.normalize import dedupe_fields
+
+    candidates = dedupe_fields(candidates)
+    # 同一 Excel 若存在多个工作表各自产生 detail_sheet_total，只保留主明细表（非零最大值）一项，避免歧义
+    d_totals = [c for c in candidates if c["field_name"] == "detail_sheet_total"]
+    if len(d_totals) > 1:
+        best_dt = max(d_totals, key=lambda c: parse_money(c["normalized_value"]) or 0)
+        candidates = [c for c in candidates if c["field_name"] != "detail_sheet_total"] + [best_dt]
+    # 视觉大模型兜底：非截图留档的票据类文档（PDF 或图片），若识别出发票号但缺价税合计，自动读原图补全金额
+    has_inv_no = any(c["field_name"] == "invoice_no" for c in candidates)
+    has_inv_total = any(c["field_name"] == "invoice_total" for c in candidates)
+    looks_invoice_text = "发票" in (path.name or "") or any("发票" in (b.get("text") or "") for b in all_blocks)
+    is_form_screenshot = "审批单详情截图" in (path.name or "") or "官方导出" in (path.name or "")
+    if not is_form_screenshot and fmt in ("pdf", "png", "jpg", "tiff") and ((has_inv_no and not has_inv_total) or (not has_inv_no and looks_invoice_text)):
+        v_img: Path | None = None
+        if fmt in ("png", "jpg", "tiff"):
+            v_img = path
+        else:
+            render_dir = out_dir / "page_renders"
+            render_dir.mkdir(parents=True, exist_ok=True)
+            prefix = render_dir / "vision_page_001"
+            pdftoppm = resolve_pdftoppm_bin(cfg)
+            subprocess.run([pdftoppm, "-png", "-r", "200", "-f", "1", "-l", "1", str(path), str(prefix)], capture_output=True, timeout=60)
+            pngs = sorted(render_dir.glob("vision_page_001*.png"))
+            v_img = pngs[0] if pngs else None
+        if v_img and hasattr(ocr, "vision_extract_invoice_fields"):
+            vfields = ocr.vision_extract_invoice_fields(str(v_img), file_key_hint=str(path.name))
+            name_map = {"invoice_no": "发票号码（视觉识别）", "invoice_total": "价税合计（视觉识别）", "invoice_date": "开票日期（视觉识别）", "buyer_title": "购买方名称（视觉识别）"}
+            for k, val in (vfields or {}).items():
+                if not val:
+                    continue
+                existing_same = [c for c in candidates if c["field_name"] == k and str(c["normalized_value"]).strip()]
+                if existing_same:
+                    # 若本地已有合法非空值则跳过；但若本地发票号位数可疑（如误把发票代码/电话当发票号），且视觉给出合法 8/20 位号，则替换
+                    if k == "invoice_no":
+                        vlen = len(re.sub(r"\D", "", str(val)))
+                        valid_local = any(len(re.sub(r"\D", "", str(c["normalized_value"]))) in (20, 8) for c in existing_same)
+                        if valid_local or vlen not in (20, 8):
+                            continue
+                        for c in existing_same:
+                            candidates.remove(c)
+                    else:
+                        continue
+                candidates.append({
+                    "field_name": k,
+                    "raw_value": val,
+                    "normalized_value": normalize_invoice_no(val) if k == "invoice_no" else val,
+                    "confidence": 0.95,
+                    "source_locator": name_map.get(k, k),
+                    "excerpt": f"视觉模型识别：{k} = {val}",
+                    "evidence_file": str(v_img),
+                    "bbox": [],
+                })
 
     ir = {
         "document_id": "doc_" + uuid.uuid4().hex[:16],

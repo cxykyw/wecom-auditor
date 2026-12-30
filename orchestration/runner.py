@@ -19,7 +19,6 @@ from core.config import ensure_data_dirs
 from core.errors import AuditorError
 from core.state_machine import ITEM_TRANSITIONS, advance
 from ingestion.files import detect_type, safe_name, sha256_file
-from ingestion.ocr import TesseractOCR
 from ingestion.pipeline import IngestionPipeline
 from orchestration.state import runner_state
 from persistence.db import (
@@ -55,7 +54,9 @@ class BatchRunner:
         self.source_app = source_app
         self.dirs = ensure_data_dirs(cfg)
         self.Session = get_session_factory(Path(cfg["app"]["data_dir"]) / "database" / "auditor.db")
-        self.ocr = ocr or TesseractOCR(cfg)
+        from ingestion.ocr import HybridOCR
+
+        self.ocr = ocr or HybridOCR(cfg)
         self.pipeline = IngestionPipeline(self.Session, cfg, self.ocr)
 
     def _set_run_status(self, run_id: str, status: str, extra: dict | None = None):

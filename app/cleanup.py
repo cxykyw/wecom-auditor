@@ -110,8 +110,15 @@ def _collect_cleanup_plan(
 
         pks = [a.id for a in target_aps]
         # 候选批次：显式指定的 run_ids + 被选中审批单所属的 run_id（当该批次剩余单据为 0 时一并清理空批次壳）
+        # 同时自动包含所有「已无任何审批单引用」的空批次壳记录，避免残留空批次和旧报告。
         ap_run_ids = {a.run_id for a in target_aps if a.run_id}
-        cand_run_ids = run_id_set | ap_run_ids
+        all_runs_for_orphan_check = list(s.scalars(select(TaskRun)).all())
+        orphan_run_ids = set()
+        for r in all_runs_for_orphan_check:
+            has_ap = s.scalar(select(func.count(Approval.id)).where(Approval.run_id == r.run_id))
+            if not has_ap:
+                orphan_run_ids.add(r.run_id)
+        cand_run_ids = run_id_set | ap_run_ids | orphan_run_ids
         target_runs = list(s.scalars(select(TaskRun).where(TaskRun.run_id.in_(list(cand_run_ids)))).all()) if cand_run_ids else []
 
         # 仅当某批次不再有任何“保留的审批单”引用它时，才删除该批次的 TaskRun 壳记录
@@ -378,7 +385,39 @@ def execute_cleanup(Session, data_root: Path, run_ids: list[str] | None = None, 
         if runs_del_ids:
             s.execute(delete(SystemEvent).where(SystemEvent.run_id.in_(runs_del_ids)))
             s.execute(delete(TaskRun).where(TaskRun.run_id.in_(runs_del_ids)))
+        # 兜底清理孤儿 TaskStep（其 approval_id 对应的单据已不存在，且非批次级空 approval_id 步骤）
+        s.execute(
+            delete(TaskStep).where(
+                TaskStep.approval_id != "",
+                ~TaskStep.approval_id.in_(select(Approval.id)),
+            )
+        )
+        # 孤儿批次级 TaskStep（run_id 已不存在于 task_runs）
+        s.execute(delete(TaskStep).where(~TaskStep.run_id.in_(select(TaskRun.run_id))))
+        # 孤儿系统事件（run_id 已不存在）
+        s.execute(delete(SystemEvent).where(SystemEvent.run_id != "", ~SystemEvent.run_id.in_(select(TaskRun.run_id))))
         s.commit()
+
+    # 4) 二次扫描孤儿磁盘文件（清理期间后台 AI 复核可能刚写入了已删单据的缓存 JSON）
+    orphan_disk_removed = 0
+    with Session() as s:
+        live_pks = {r[0] for r in s.execute(select(Approval.id)).all()}
+    for sub in ("ai_reviews", "extracted"):
+        sub_dir = Path(data_root).resolve() / sub
+        if not sub_dir.is_dir():
+            continue
+        for item in list(sub_dir.iterdir()):
+            key = item.stem if item.suffix.lower() == ".json" else item.name
+            if key.startswith("app_") and key not in live_pks:
+                try:
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                    orphan_disk_removed += 1
+                    freed_bytes += 0
+                except OSError:
+                    pass
 
     return {
         "ok": True,
