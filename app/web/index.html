@@ -15,6 +15,7 @@
     <nav class="nav-tabs">
       <button class="nav-tab active" data-page="workbench" onclick="switchPage('workbench')">工作台</button>
       <button class="nav-tab" data-page="runs" onclick="switchPage('runs')">运行记录</button>
+      <button class="nav-tab" data-page="aiSettings" onclick="openAiSettingsModal()">API 设置</button>
       <button class="nav-tab" data-page="cleanup" onclick="openCleanupModal()">数据清理</button>
     </nav>
   </header>
@@ -343,6 +344,74 @@
   </div>
 
   <div id="toast" class="toast" style="display:none"></div>
+  <!-- API / 大模型接口设置弹窗 -->
+  <div id="aiSettingsModal" class="modal-mask" style="display:none" onclick="if(event.target===this)closeAiSettingsModal()">
+    <div class="modal modal-lg" style="max-width:660px">
+      <div class="modal-head">
+        <h3>API 接口与大模型设置</h3>
+        <button class="modal-close" onclick="closeAiSettingsModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="callout callout-warn" style="margin-bottom:14px">
+          兼容所有支持 <b>OpenAI 标准 /chat/completions</b> 接口的平台（Kimi、DeepSeek、智谱、通义千问、硅基流动、OpenAI、Ollama 等）。<br/>
+          同一个模型同时用于：<b>AI 辅助复核（文字分析）</b> 与 <b>票据视觉 OCR 兜底（图片识别）</b>。若选择的模型不支持读图（如 DeepSeek 文本模型），建议关闭下方「票据图片视觉兜底」。
+        </div>
+
+        <div style="display:grid;gap:12px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">快速选择平台</label>
+            <select id="aiPresetSelect" class="input" style="flex:1" onchange="applyAiPreset()"></select>
+          </div>
+          <div class="small muted" id="aiPresetHint" style="margin-top:-6px;margin-left:106px"></div>
+
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">启用 AI 功能</label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+              <input type="checkbox" id="aiEnabledInput" /> 启用 AI 辅助复核（审批意见自动生成）
+            </label>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">接口地址</label>
+            <input id="aiBaseUrlInput" class="input" style="flex:1" placeholder="例如 https://api.moonshot.cn/v1" />
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">API 密钥</label>
+            <input id="aiApiKeyInput" type="password" class="input" style="flex:1" placeholder="sk-..." autocomplete="new-password" />
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">模型名称</label>
+            <input id="aiModelInput" class="input" style="flex:1" placeholder="例如 kimi-latest / glm-4v-flash / deepseek-chat" />
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">超时（秒）</label>
+            <input id="aiTimeoutInput" type="number" min="10" max="600" class="input" style="width:120px" value="90" />
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px">票据视觉识别</label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+              <input type="checkbox" id="aiVisionFallbackInput" checked /> 开启票据图片视觉模型兜底（读不出票价/发票号时调用 AI 读原图）
+            </label>
+          </div>
+
+          <div id="aiTestResult" class="small" style="min-height:20px;color:#475569"></div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
+          <button class="btn btn-outline" id="btnTestAiConn" onclick="testAiConnection()">测试连接</button>
+          <div style="display:flex;gap:10px">
+            <button class="btn btn-outline" onclick="closeAiSettingsModal()">取消</button>
+            <button class="btn btn-primary" id="btnSaveAiSettings" onclick="saveAiSettings()">保存并生效</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

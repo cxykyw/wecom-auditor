@@ -1478,6 +1478,108 @@ function closeCleanupModal() {
   document.getElementById('cleanupModal').style.display = 'none';
 }
 
+// ---------------- API 接口设置弹窗 ----------------
+let aiPresetsCache = [];
+let aiCurrentMaskedKey = '';
+
+async function openAiSettingsModal() {
+  document.getElementById('aiSettingsModal').style.display = 'flex';
+  document.getElementById('aiTestResult').textContent = '';
+  try {
+    const s = await api('/api/ai-settings');
+    aiPresetsCache = s.presets || [];
+    const sel = document.getElementById('aiPresetSelect');
+    sel.innerHTML = aiPresetsCache.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    document.getElementById('aiEnabledInput').checked = !!s.enabled;
+    document.getElementById('aiBaseUrlInput').value = s.base_url || '';
+    document.getElementById('aiModelInput').value = s.model || '';
+    document.getElementById('aiTimeoutInput').value = s.timeout_sec || 90;
+    document.getElementById('aiVisionFallbackInput').checked = s.vision_fallback !== false;
+    aiCurrentMaskedKey = s.has_api_key ? (s.api_key_masked || '已配置密钥') : '';
+    document.getElementById('aiApiKeyInput').value = '';
+    document.getElementById('aiApiKeyInput').placeholder = s.has_api_key
+      ? `已配置（${aiCurrentMaskedKey}），留空表示不修改`
+      : '输入 API Key（本地 Ollama 等免密钥平台可留空）';
+    // 尝试匹配预设选中项
+    const matchPreset = aiPresetsCache.find(p => p.base_url && p.base_url.replace(/\/+$/, '') === (s.base_url || '').replace(/\/+$/, ''));
+    sel.value = matchPreset ? matchPreset.id : 'custom';
+    document.getElementById('aiPresetHint').textContent = matchPreset ? (matchPreset.hint || '') : '';
+  } catch (e) {
+    toast('加载 API 设置失败：' + e.message, 4000);
+  }
+}
+
+function closeAiSettingsModal() {
+  document.getElementById('aiSettingsModal').style.display = 'none';
+}
+
+function applyAiPreset() {
+  const id = document.getElementById('aiPresetSelect').value;
+  const p = aiPresetsCache.find(x => x.id === id);
+  document.getElementById('aiPresetHint').textContent = p ? (p.hint || '') : '';
+  if (p && p.base_url) {
+    document.getElementById('aiBaseUrlInput').value = p.base_url;
+    document.getElementById('aiModelInput').value = p.model || '';
+    if (id === 'ollama') document.getElementById('aiEnabledInput').checked = true;
+  }
+}
+
+async function testAiConnection() {
+  const btn = document.getElementById('btnTestAiConn');
+  const box = document.getElementById('aiTestResult');
+  btn.disabled = true;
+  btn.textContent = '正在测试连接…';
+  box.style.color = '#475569';
+  box.textContent = '正在向模型接口发送测试请求，请稍候…';
+  try {
+    const res = await postJson('/api/ai-settings/test', {
+      base_url: document.getElementById('aiBaseUrlInput').value.trim(),
+      model: document.getElementById('aiModelInput').value.trim(),
+      api_key: document.getElementById('aiApiKeyInput').value.trim(),
+      timeout_sec: parseInt(document.getElementById('aiTimeoutInput').value || '60', 10),
+    });
+    box.style.color = '#16a34a';
+    box.textContent = '✓ ' + (res.message || '连接成功');
+  } catch (e) {
+    box.style.color = '#dc2626';
+    box.textContent = '✗ 测试失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '测试连接';
+  }
+}
+
+async function saveAiSettings() {
+  const btn = document.getElementById('btnSaveAiSettings');
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try {
+    const res = await postJson('/api/ai-settings', {
+      enabled: document.getElementById('aiEnabledInput').checked,
+      base_url: document.getElementById('aiBaseUrlInput').value.trim(),
+      api_key: document.getElementById('aiApiKeyInput').value.trim(),
+      model: document.getElementById('aiModelInput').value.trim(),
+      timeout_sec: parseInt(document.getElementById('aiTimeoutInput').value || '90', 10),
+      vision_fallback: document.getElementById('aiVisionFallbackInput').checked,
+    });
+    toast(res.message || 'AI 接口设置已保存', 4500);
+    closeAiSettingsModal();
+    // 重新加载当前单据详情并触发 AI 复核（若已启用）
+    try { state.aiStatus = await api('/api/ai-assist/status'); } catch (e) {}
+    if (state.selectedApprovalId) {
+      await loadDetail(state.selectedApprovalId);
+      if (state.aiStatus && state.aiStatus.enabled && !state.aiReview) {
+        requestAiReview(false);
+      }
+    }
+  } catch (e) {
+    toast('保存失败：' + e.message, 5000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存并生效';
+  }
+}
+
 async function submitChangeDataDir() {
   const inp = document.getElementById('dataDirInput');
   const newDir = (inp.value || '').trim();

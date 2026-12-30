@@ -491,6 +491,10 @@ class Handler(BaseHTTPRequestHandler):
                     "data_dir": str(CTX.cfg["app"]["data_dir"]),
                     "project_root": str(PROJECT_ROOT),
                 })
+            elif path == "/api/ai-settings":
+                from app.ai_settings import get_ai_settings_view
+
+                self._send_json(get_ai_settings_view(CTX.cfg))
             elif path == "/api/report":
                 self._api_report(q.get("run_id", ""), download=True)
             elif path == "/api/file":
@@ -576,6 +580,14 @@ class Handler(BaseHTTPRequestHandler):
 
                 res = rebind_data_dir(CTX, str(body.get("data_dir") or ""), bool(body.get("migrate", True)))
                 self._send_json(res)
+            elif path == "/api/ai-settings":
+                from app.ai_settings import save_ai_settings
+
+                self._send_json(save_ai_settings(CTX.cfg, body or {}))
+            elif path == "/api/ai-settings/test":
+                from app.ai_settings import run_ai_connection_test
+
+                self._send_json(run_ai_connection_test(body or {}))
             else:
                 self._send_json({"error": "接口不存在"}, 404)
         except Exception as exc:
