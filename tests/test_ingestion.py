@@ -216,3 +216,36 @@ def test_pdf_pages_broken_xref_uses_pdftotext_before_ocr(monkeypatch, tmp_path):
     fmap = {c["field_name"]: c["normalized_value"] for c in cands}
     assert fmap["invoice_no"] == "26349119423008891915"
     assert fmap["invoice_total"] == "240.00"
+
+
+
+def test_pdf_content_stream_fallback_for_nonstandard_ticket_pdf(tmp_path):
+    """模拟字体描述符损坏（pypdf 读不出且禁用 pdftotext）的铁路客票，验证内容流直读还原 UTF-16BE 文字。"""
+    import zlib
+    from ingestion.extractors import _content_stream_pages_text
+
+    def hex_u16(s: str) -> bytes:
+        return ("<" + s.encode("utf-16-be").hex().upper() + ">").encode("ascii")
+
+    chars = "发票号码:26349119423008891915票价:240.00"
+    # Put each character in its own BT block with distinct x coordinates (like 12306 PDF)
+    parts = []
+    for i, ch in enumerate(chars):
+        x = 10 + i * 8
+        hex_s = ch.encode("utf-16-be").hex().upper()
+        parts.append(f"BT /FXF1 10 Tf 1 0 0 1 {x} 100 Tm <{hex_s}> Tj ET\n".encode("latin1"))
+    content = b"".join(parts)
+    comp = zlib.compress(content)
+    pdf_bytes = (
+        b"%PDF-1.7\n"
+        b"5 0 obj\n<< /Type /Page /Resources << /Font << /FXF1 13 0 R >> >> /Contents 6 0 R >>\nendobj\n"
+        + f"6 0 obj\n<< /Length {len(comp)} /Filter /FlateDecode >>\nstream\n".encode("latin1")
+        + comp + b"\nendstream\nendobj\n"
+        + b"13 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /UniGB-UCS2-H >>\nendobj\n"
+        + b"trailer << >>\n%%EOF"
+    )
+    p = tmp_path / "fake_ticket.pdf"
+    p.write_bytes(pdf_bytes)
+    out = _content_stream_pages_text(p)
+    assert 0 in out
+    assert "发票号码:26349119423008891915" in out[0].replace(" ", "")

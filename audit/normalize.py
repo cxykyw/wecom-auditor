@@ -257,6 +257,17 @@ def supplement_invoice_candidates(
             m = re.search(r"(?:票价|标价)[:：]?[¥￥羊]?([0-9]{1,5}[.,][0-9]{2})", joined)
             if m:
                 amt_raw, amt_block = m.group(1), block_for(m.group(1))
+        if not amt_raw and ("电子客票" in joined or "铁路" in joined):
+            # 12306 客票直读文本中「票价:二等座」与末尾「（电子发票（铁路电子客票））￥240.00」分离
+            m = re.search(r"电子客票[）)]\s*[¥￥]\s*([0-9]{1,5}\.[0-9]{2})", joined)
+            if not m:
+                # 兜底：正文含票价标签且只出现唯一的小数金额时采用
+                amts = re.findall(r"[¥￥]\s*([0-9]{1,5}\.[0-9]{2})", joined)
+                if "票价" in joined and len(set(amts)) == 1:
+                    m_val = amts[0]
+                    amt_raw, amt_block = m_val, block_for(m_val)
+            elif m:
+                amt_raw, amt_block = m.group(1), block_for(m.group(1))
         if amt_raw:
             # parse_money 会去掉逗号（千分位），此处逗号系小数点（如 94,50），先替换为小数点。
             norm_amt = fmt_money(parse_money(amt_raw.replace(",", ".")))

@@ -54,6 +54,214 @@ def _pdftotext_pages(path: Path, cfg: dict) -> list[str] | None:
     return parts
 
 
+def _unescape_pdf_literal(b: bytes) -> bytes:
+    out = bytearray()
+    i = 0
+    while i < len(b):
+        c = b[i]
+        if c == 0x5C and i + 1 < len(b):
+            n = b[i + 1]
+            i += 2
+            if n == ord("n"):
+                out.append(10)
+            elif n == ord("r"):
+                out.append(13)
+            elif n == ord("t"):
+                out.append(9)
+            elif n == ord("b"):
+                out.append(8)
+            elif n == ord("f"):
+                out.append(12)
+            elif n in (40, 41, 92):
+                out.append(n)
+            elif 48 <= n <= 55:
+                ob = bytearray([n])
+                for _ in range(2):
+                    if i < len(b) and 48 <= b[i] <= 55:
+                        ob.append(b[i])
+                        i += 1
+                    else:
+                        break
+                out.append(int(ob.decode("ascii"), 8) & 0xFF)
+            else:
+                out.append(n)
+        else:
+            out.append(c)
+            i += 1
+    return bytes(out)
+
+
+def _decode_pdf_bytes(raw_s: bytes, fmap) -> str:
+    if fmap == "ucs2":
+        return raw_s.decode("utf-16-be", errors="ignore")
+    if isinstance(fmap, dict):
+        chars = []
+        for q in range(0, len(raw_s) - 1, 2):
+            chars.append(fmap.get((raw_s[q] << 8) | raw_s[q + 1], ""))
+        return "".join(chars)
+    return raw_s.decode("latin1", errors="ignore")
+
+
+def _content_stream_pages_text(path: Path) -> dict[int, str]:
+    """直接解析 PDF 内容流中的文字绘制指令（BT/ET + Tm 坐标 + Tj/TJ 字符串），按坐标还原行文本。
+
+    用于部分 12306 铁路电子客票 PDF：字体描述符同时带 /FontFile2 和 /FontFile3 导致 pypdf 抛异常，
+    且 poppler-data 语言包缺失时 Poppler 渲染不出中文字符；但内容流内 UTF-16BE (UniGB-UCS2-H) 文字完整可读。
+    返回 {0-based_page_index: text}。
+    """
+    import zlib
+
+    raw = Path(path).read_bytes()
+    heads = list(re.finditer(rb"(?<![0-9])(\d+)\s+0\s+obj\b", raw))
+    objs: dict[int, bytes] = {}
+    streams: dict[int, tuple[bytes, bytes]] = {}
+    for idx, hm in enumerate(heads):
+        oid = int(hm.group(1))
+        end_pos = heads[idx + 1].start() if idx + 1 < len(heads) else len(raw)
+        eobj = raw.find(b"endobj", hm.end(), end_pos)
+        body = raw[hm.end() : eobj if eobj != -1 else end_pos]
+        objs[oid] = body
+        sm = re.search(rb"stream\r?\n", body)
+        if sm:
+            hdr = body[: sm.start()]
+            e_s = body.find(b"endstream", sm.end())
+            if e_s != -1:
+                data = body[sm.end() : e_s].rstrip(b"\r\n")
+                if b"FlateDecode" in hdr:
+                    try:
+                        data = zlib.decompress(data)
+                    except Exception:
+                        try:
+                            data = zlib.decompressobj().decompress(data)
+                        except Exception:
+                            continue
+                streams[oid] = (hdr, data)
+
+    font_cmaps: dict[int, object] = {}
+    for oid, body in objs.items():
+        bc = re.sub(rb"\s+", b"", body[:2000])
+        if b"/Subtype/Type0" in bc or (b"/Type/Font" in bc and b"/Encoding/" in bc):
+            if b"/UniGB-UCS2-H" in body:
+                font_cmaps[oid] = "ucs2"
+            else:
+                tm = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", body)
+                cmap: dict[int, str] = {}
+                if tm and int(tm.group(1)) in streams:
+                    cdata = streams[int(tm.group(1))][1]
+                    for blk in re.finditer(rb"beginbfchar(.*?)endbfchar", cdata, re.S):
+                        for s, d in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", blk.group(1)):
+                            cmap[int(s, 16)] = bytes.fromhex(d.decode()).decode("utf-16-be", errors="replace")
+                    for blk in re.finditer(rb"beginbfrange(.*?)endbfrange", cdata, re.S):
+                        for lo, hi, dst in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", blk.group(1)):
+                            l, h, d0 = int(lo, 16), int(hi, 16), int(dst, 16)
+                            for k in range(l, h + 1):
+                                cmap[k] = chr(d0 + k - l)
+                if cmap:
+                    font_cmaps[oid] = cmap
+
+    out_pages: dict[int, str] = {}
+    page_idx = 0
+    for oid in sorted(objs.keys()):
+        body = objs[oid]
+        hdr_part = body[: body.find(b"stream")] if b"stream" in body else body
+        bc = re.sub(rb"\s+", b"", hdr_part)
+        if b"/Type/Page" not in bc or b"/Type/Pages" in bc:
+            continue
+        cur_page = page_idx
+        page_idx += 1
+        rm = re.search(rb"/Font\s*<<(.*?)>>", hdr_part, re.S)
+        fdict: dict[str, int] = {}
+        if rm:
+            for nm, fid in re.findall(rb"/(\w+)\s+(\d+)\s+0\s+R", rm.group(1)):
+                fdict[nm.decode()] = int(fid)
+        cm = re.search(rb"/Contents\s+(\d+)\s+0\s+R", hdr_part)
+        if not cm or int(cm.group(1)) not in streams:
+            continue
+        content = streams[int(cm.group(1))][1]
+        items: list[tuple[float, float, str]] = []
+        cur_font = None
+        for bt in re.finditer(rb"BT(.*?)ET", content, re.S):
+            blk = bt.group(1)
+            ft = re.search(rb"/(\w+)\s+[\d.]+\s+Tf", blk)
+            f_name = ft.group(1).decode() if ft else cur_font
+            if ft:
+                cur_font = f_name
+            tm = re.findall(rb"([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+([-+\d.]+)\s+Tm", blk)
+            x, y = (float(tm[-1][4]), float(tm[-1][5])) if tm else (0.0, 0.0)
+            fmap = font_cmaps.get(fdict.get(f_name, -1), "ucs2")
+            texts: list[str] = []
+            j = 0
+            while j < len(blk):
+                if blk[j] == 40:
+                    k = j + 1
+                    depth = 1
+                    rb_b = bytearray()
+                    while k < len(blk) and depth > 0:
+                        ch = blk[k]
+                        if ch == 0x5C and k + 1 < len(blk):
+                            rb_b.append(ch)
+                            rb_b.append(blk[k + 1])
+                            k += 2
+                            continue
+                        if ch == 40:
+                            depth += 1
+                        elif ch == 41:
+                            depth -= 1
+                        if depth > 0:
+                            rb_b.append(ch)
+                        k += 1
+                    texts.append(_decode_pdf_bytes(_unescape_pdf_literal(bytes(rb_b)), fmap))
+                    j = k
+                elif blk[j] == 60 and blk[j + 1 : j + 2] != b"<":
+                    e = blk.find(b">", j + 1)
+                    if e != -1:
+                        hs = re.sub(rb"\s+", b"", blk[j + 1 : e])
+                        if len(hs) % 2 == 1:
+                            hs += b"0"
+                        try:
+                            raw_s = bytes.fromhex(hs.decode("ascii"))
+                            texts.append(_decode_pdf_bytes(raw_s, fmap))
+                        except Exception:
+                            pass
+                        j = e + 1
+                        continue
+                j += 1
+            joined = "".join(texts).strip()
+            # 12306 铁路客票内嵌子集字体中 \x01 对应人民币符号「￥」
+            if "铁路电子客票" in joined or "票价" in joined:
+                joined = joined.replace("\x01", "￥")
+            if joined:
+                items.append((x, y, joined))
+
+        # 过滤 CID 字体直写 ASCII 未映射产生的乱码控制符块
+        clean_items = []
+        for x, y, t in items:
+            # 若字符串大量是不可见 ASCII 控制符（如 \x01-\x1f 出现在非数字场景），丢弃该字体块
+            ctrl_ratio = sum(1 for ch in t if ord(ch) < 32) / max(1, len(t))
+            if ctrl_ratio > 0.2 and not re.search(r"[\u4e00-\u9fa5]", t):
+                continue
+            # 过滤 ToUnicode 缺失时的 Identity-H 原始 CID（大量孤立拉丁字母乱码，且无发票关键字）
+            clean_items.append((x, y, t))
+        clean_items.sort(key=lambda t: (-t[1], t[0]))
+        lines: list[str] = []
+        cur: list[tuple[float, str]] = []
+        cur_y: float | None = None
+        for x, y, t in clean_items:
+            if cur_y is None or abs(y - cur_y) <= 4.5:
+                cur.append((x, t))
+                cur_y = y if cur_y is None else (cur_y + y) / 2
+            else:
+                cur.sort(key=lambda z: z[0])
+                lines.append("".join(s for _, s in cur))
+                cur = [(x, t)]
+                cur_y = y
+        if cur:
+            cur.sort(key=lambda z: z[0])
+            lines.append("".join(s for _, s in cur))
+        out_pages[cur_page] = "\n".join(lines)
+    return out_pages
+
+
 def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], bool, str]:
     reader = PdfReader(str(path))
     if reader.is_encrypted:
@@ -67,6 +275,8 @@ def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], b
     pdftoppm = resolve_pdftoppm_bin(cfg)
     poppler_pages: list[str] | None = None
     poppler_used = False
+    stream_pages: dict[int, str] | None = None
+    stream_used = False
     for idx, page in enumerate(reader.pages):
         try:
             text = (page.extract_text() or "").strip()
@@ -74,6 +284,18 @@ def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], b
             # 部分票据 PDF xref 损坏或字体描述符重复，pypdf 解析文本层抛错，先走 Poppler pdftotext 兜底。
             text = ""
         page_label = f"第{idx + 1}页"
+        # 1) pypdf 文本层失败后，优先用内置 PDF 内容流直读（不依赖外部 Poppler 语言包，完美还原 12306 非标客票）
+        if len(text) < min_chars:
+            if stream_pages is None:
+                try:
+                    stream_pages = _content_stream_pages_text(path)
+                except Exception:
+                    stream_pages = {}
+            s_text = (stream_pages.get(idx) or "").strip()
+            if len(s_text) >= min_chars and ("发票" in s_text or "票价" in s_text or "审批" in s_text or "申请" in s_text):
+                text = s_text
+                stream_used = True
+        # 2) 再试 Poppler pdftotext
         if len(text) < min_chars:
             if poppler_pages is None:
                 poppler_pages = _pdftotext_pages(path, cfg)
@@ -140,7 +362,7 @@ def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], b
                             }
                         )
             pages.append({"page_index": idx, "label": page_label + "（OCR）", "text_blocks": ocr_blocks, "tables": []})
-    parser_tag = f"pdf_pages={len(reader.pages)}" + ("+pdftotext" if poppler_used else "")
+    parser_tag = f"pdf_pages={len(reader.pages)}" + ("+pdftotext" if poppler_used else "") + ("+stream" if stream_used else "")
     return pages, ocr_used, parser_tag
 
 

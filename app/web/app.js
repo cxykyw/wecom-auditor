@@ -779,29 +779,27 @@ function renderAmountAuditBlock(d) {
   else if (r.status === 'REVIEW' || r.status === 'ERROR') { level = 'review'; badgeCls = 'warn'; badgeText = '待确认'; }
   else { level = 'na'; badgeCls = 'gray'; badgeText = '不适用'; }
 
-  // 只展示上面三列数字看不出来的信息：不通过时的差额拆解，或无法比对的原因
+  // 差额拆解（不通过/待确认时）+ 票据明细（所有状态都提供，默认折叠，方便人工自行核对）
   let breakdownHtml = '';
-  if (level === 'fail' || level === 'review' || level === 'na') {
-    const parts = [];
-    if (formAmt !== null && otherAmt !== null) {
-      parts.push(`<div class="amt-calc-line">申请 ¥${fmtAmt(formAmt.toFixed(2))} − ${otherLabel} ¥${fmtAmt(otherAmt.toFixed(2))} = <b class="${diffAbs && diffAbs >= 0.01 ? 'red' : ''}">${diffNum !== null && diffNum < 0 ? '−' : ''}¥${fmtAmt((diffAbs || 0).toFixed(2))}</b>${diffDir && diffAbs >= 0.01 ? `<span class="amt-dir">${esc(diffDir)}</span>` : ''}</div>`);
-    }
-    const cItems = Array.isArray(comp.receipt_items) ? comp.receipt_items : [];
-    if (cItems.length) {
-      const listHtml = cItems.map(it => `<div class="amt-ticket-row">
-        <span class="amt-ticket-name" title="${esc(it.name)}">${esc(it.name)}</span>
-        ${it.invoice_no ? `<span class="amt-ticket-no">${esc(it.invoice_no)}</span>` : ''}
-        <b>¥${fmtAmt(it.amount)}</b>
-      </div>`).join('');
-      parts.push(`<details class="amt-tickets">
-        <summary>票据明细（共 ${cItems.length} 张，合计 ¥${fmtAmt((otherAmt ?? 0).toFixed(2))}）${comp.missing_amount_invoice_count > 0 ? ` · 另有 ${comp.missing_amount_invoice_count} 份未识别金额` : ''}<span class="amt-tickets-hint">点击展开全部</span></summary>
-        <div class="amt-tickets-list">${listHtml}</div>
-      </details>`);
-    } else if (comp.missing_amount_invoice_count > 0 || otherAmt === null) {
-      parts.push(`<div class="amt-sub-note">${otherAmt !== null ? `另有 ${comp.missing_amount_invoice_count} 份票据未识别到价税合计，差额需补识后再核对` : '未识别到票据金额，无法自动比对'}</div>`);
-    }
-    breakdownHtml = parts.join('');
+  const parts = [];
+  if ((level === 'fail' || level === 'review' || level === 'na') && formAmt !== null && otherAmt !== null) {
+    parts.push(`<div class="amt-calc-line">申请 ¥${fmtAmt(formAmt.toFixed(2))} − ${otherLabel} ¥${fmtAmt(otherAmt.toFixed(2))} = <b class="${diffAbs && diffAbs >= 0.01 ? 'red' : ''}">${diffNum !== null && diffNum < 0 ? '−' : ''}¥${fmtAmt((diffAbs || 0).toFixed(2))}</b>${diffDir && diffAbs >= 0.01 ? `<span class="amt-dir">${esc(diffDir)}</span>` : ''}</div>`);
   }
+  const cItems = Array.isArray(comp.receipt_items) ? comp.receipt_items : [];
+  if (cItems.length) {
+    const listHtml = cItems.map(it => `<div class="amt-ticket-row">
+      <span class="amt-ticket-name" title="${esc(it.name)}">${esc(it.name)}</span>
+      ${it.invoice_no ? `<span class="amt-ticket-no">${esc(it.invoice_no)}</span>` : ''}
+      <b>¥${fmtAmt(it.amount)}</b>
+    </div>`).join('');
+    parts.push(`<details class="amt-tickets">
+      <summary>票据明细（共 ${cItems.length} 张，合计 ¥${fmtAmt((otherAmt ?? 0).toFixed(2))}）${comp.missing_amount_invoice_count > 0 ? ` · 另有 ${comp.missing_amount_invoice_count} 份未识别金额` : ''}<span class="amt-tickets-hint">点击展开全部</span></summary>
+      <div class="amt-tickets-list">${listHtml}</div>
+    </details>`);
+  } else if (level !== 'pass' && (comp.missing_amount_invoice_count > 0 || otherAmt === null)) {
+    parts.push(`<div class="amt-sub-note">${otherAmt !== null ? `另有 ${comp.missing_amount_invoice_count} 份票据未识别到价税合计，差额需补识后再核对` : '未识别到票据金额，无法自动比对'}</div>`);
+  }
+  breakdownHtml = parts.join('');
 
   const reviewHtml = renderInlineReviewActions(r);
   const reviewedTag = r.review_decision ? `<span class="review-done-inline" style="font-size:12px">已处理：${esc(r.review_decision)}</span>` : '';
