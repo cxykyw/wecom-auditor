@@ -14,10 +14,44 @@ from pptx import Presentation
 from pypdf import PdfReader
 
 from audit.normalize import extract_candidates_from_blocks, fmt_money, normalize_invoice_no, parse_money, supplement_invoice_candidates
-from core.platform_tools import resolve_pdftoppm_bin
+from core.platform_tools import resolve_pdftoppm_bin, resolve_binary
 from ingestion.files import sha256_file
 
 PARSER_VERSION = "1.0.0"
+
+
+def resolve_pdftotext_bin(cfg: dict) -> str:
+    pdftoppm = Path(resolve_pdftoppm_bin(cfg))
+    sibling = pdftoppm.with_name("pdftotext.exe" if pdftoppm.suffix.lower() == ".exe" else "pdftotext")
+    candidates = [sibling] if sibling.is_file() else []
+    return resolve_binary(cfg.get("ocr", {}).get("pdftotext_bin"), "pdftotext", candidates)
+
+
+def _pdftotext_pages(path: Path, cfg: dict) -> list[str] | None:
+    """用 Poppler pdftotext 按页提取文本层。
+
+    部分铁路电子客票 PDF 的 xref 交叉引用表偏移损坏，pypdf 不会自动重建而抛出
+    More than one /FontFile found 等异常，导致文本层被误判为空；pdftotext 会自动重建 xref。
+    """
+    pdftotext = resolve_pdftotext_bin(cfg)
+    if not pdftotext or not Path(pdftotext).is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [pdftotext, "-enc", "UTF-8", "-layout", str(path), "-"],
+            capture_output=True,
+            timeout=60,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not getattr(proc, "stdout", b""):
+        return None
+    out_bytes = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode("utf-8")
+    raw = out_bytes.decode("utf-8", errors="replace")
+    parts = raw.split("\x0c")
+    if parts and not parts[-1].strip():
+        parts.pop()
+    return parts
 
 
 def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], bool, str]:
@@ -31,13 +65,23 @@ def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], b
     ocr_used = False
     min_chars = int(cfg.get("ocr", {}).get("min_pdf_text_chars", 12))
     pdftoppm = resolve_pdftoppm_bin(cfg)
+    poppler_pages: list[str] | None = None
+    poppler_used = False
     for idx, page in enumerate(reader.pages):
         try:
             text = (page.extract_text() or "").strip()
         except Exception:
-            # 部分票据 PDF 字体描述符重复（FontFile2/FontFile3），pypdf 解析文本层抛错，改用渲染后 OCR。
+            # 部分票据 PDF xref 损坏或字体描述符重复，pypdf 解析文本层抛错，先走 Poppler pdftotext 兜底。
             text = ""
         page_label = f"第{idx + 1}页"
+        if len(text) < min_chars:
+            if poppler_pages is None:
+                poppler_pages = _pdftotext_pages(path, cfg)
+            if poppler_pages and idx < len(poppler_pages):
+                p_text = poppler_pages[idx].strip()
+                if len(p_text) >= min_chars:
+                    text = p_text
+                    poppler_used = True
         if len(text) >= min_chars:
             blocks = [
                 {
@@ -96,7 +140,8 @@ def _pdf_pages(path: Path, out_dir: Path, ocr, cfg: dict) -> tuple[list[dict], b
                             }
                         )
             pages.append({"page_index": idx, "label": page_label + "（OCR）", "text_blocks": ocr_blocks, "tables": []})
-    return pages, ocr_used, f"pdf_pages={len(reader.pages)}"
+    parser_tag = f"pdf_pages={len(reader.pages)}" + ("+pdftotext" if poppler_used else "")
+    return pages, ocr_used, parser_tag
 
 
 def _image_doc(path: Path, ocr) -> tuple[list[dict], bool, str]:

@@ -159,6 +159,7 @@ def test_pdf_pages_extract_text_exception_uses_ocr(monkeypatch, tmp_path):
         pages = [FakePage()]
 
     monkeypatch.setattr(ex, "PdfReader", lambda _: FakeReader())
+    monkeypatch.setattr(ex, "_pdftotext_pages", lambda path, cfg: None)
 
     def fake_run(cmd, **kwargs):
         prefix = cmd[-1]
@@ -179,3 +180,39 @@ def test_pdf_pages_extract_text_exception_uses_ocr(monkeypatch, tmp_path):
     assert ocr_used is True
     joined = " ".join(b["text"] for b in pages[0]["text_blocks"])
     assert "电子发票" in joined and "94,50" in joined
+
+
+def test_pdf_pages_broken_xref_uses_pdftotext_before_ocr(monkeypatch, tmp_path):
+    """铁路客票 PDF xref 损坏导致 pypdf 抛 FontFile 异常时，先用 pdftotext 读文本层，不丢文字。"""
+    import ingestion.extractors as ex
+
+    class FakePage:
+        def extract_text(self):
+            raise ValueError("More than one /FontFile found")
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [FakePage()]
+
+    monkeypatch.setattr(ex, "PdfReader", lambda _: FakeReader())
+    ticket_text = (
+        "电子发票（铁路电子客票）\n"
+        "发票号码:26349119423008891915 开票日期:2026年12月20日\n"
+        "票价:￥240.00\n"
+        "购买方名称:上海七条渔农业科技有限公司\n"
+    )
+    monkeypatch.setattr(ex, "_pdftotext_pages", lambda path, cfg: [ticket_text])
+
+    class ShouldNotRunOCR:
+        def recognize(self, path):
+            raise AssertionError("pdftotext 已提取到完整文本层，不应再走 OCR")
+
+    pages, ocr_used, parser_id = ex._pdf_pages(tmp_path / "t.pdf", tmp_path, ShouldNotRunOCR(), {"ocr": {}})
+    assert ocr_used is False
+    assert "+pdftotext" in parser_id
+    cands = extract_candidates_from_blocks(pages[0]["text_blocks"], locator_prefix="t")
+    from audit.normalize import supplement_invoice_candidates
+    cands += supplement_invoice_candidates(pages[0]["text_blocks"], cands, "合肥-上海.pdf")
+    fmap = {c["field_name"]: c["normalized_value"] for c in cands}
+    assert fmap["invoice_no"] == "26349119423008891915"
+    assert fmap["invoice_total"] == "240.00"

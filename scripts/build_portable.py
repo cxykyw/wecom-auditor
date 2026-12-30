@@ -121,6 +121,9 @@ def build_minimal_poppler(target: Path):
     dst_bin = target / "vendor" / "poppler" / "bin"
     dst_bin.mkdir(parents=True, exist_ok=True)
     shutil.copy2(bin_dir / "pdftoppm.exe", dst_bin / "pdftoppm.exe")
+    # 同步打包 pdftotext.exe：部分铁路客票 PDF xref 损坏时用它读取完整文本层，无需 OCR
+    if (bin_dir / "pdftotext.exe").is_file():
+        shutil.copy2(bin_dir / "pdftotext.exe", dst_bin / "pdftotext.exe")
     # 复制非 api-ms 的核心依赖 + 验证过的附加库；api-ms 转发库 Windows 10/11 自带，不需要带
     for dll_name in POPPLER_REQUIRED_DLLS:
         src = bin_dir / dll_name
