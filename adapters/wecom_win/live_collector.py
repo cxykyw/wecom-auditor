@@ -272,7 +272,7 @@ def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
     title_part_re = re.compile(r"^的(?:报销|费用|采购|付款|出差|申请)")
     best_pair = None
     for nm, r in header_row_nodes:
-        if not re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fa5·]{1,12}", nm):
+        if not re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fa5·]{1,24}", nm):
             continue
         for sn, sr in header_row_nodes:
             if not title_part_re.match(sn) or len(sn) > 6:
@@ -737,6 +737,53 @@ def _post_click_screen_on_render(render_hwnd: int, screen_x: int, screen_y: int)
     _post_click(render_hwnd, pt.x, pt.y)
 
 
+def _physical_click_screen(screen_x: int, screen_y: int):
+    """临时借用鼠标光标做一次真实左键点击，点击后立即恢复用户原光标位置。
+
+    用于企业微信新版 WebView2 内嵌页（无窗口渲染模式下不响应 PostMessage 鼠标消息）。
+    """
+    u32 = _user32()
+    cur = wintypes.POINT()
+    u32.GetCursorPos(ctypes.byref(cur))
+    try:
+        u32.SetCursorPos(int(screen_x), int(screen_y))
+        time.sleep(0.12)
+        u32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        time.sleep(0.06)
+        u32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+    finally:
+        time.sleep(0.05)
+        u32.SetCursorPos(cur.x, cur.y)
+
+
+def _smart_click_screen(screen_x: int, screen_y: int, render_hwnd: int | None = None, top_hwnd: int | None = None):
+    """优先后台 PostMessage 点击；当目标页面为 WebView2（UIA 不可读）时走物理屏幕点击。"""
+    import win32gui as _wg
+
+    if render_hwnd and _uia_available_on_hwnd(render_hwnd):
+        _post_click_screen_on_render(render_hwnd, screen_x, screen_y)
+        return
+    if top_hwnd and _wg.IsWindow(top_hwnd):
+        try:
+            _wg.SetForegroundWindow(top_hwnd)
+            time.sleep(0.25)
+        except Exception:
+            pass
+    _physical_click_screen(screen_x, screen_y)
+
+
+def _uia_available_on_hwnd(hwnd: int) -> bool:
+    """检查目标窗口的 UIA 树是否真实包含可读文本（WebView2 渲染下 UIA 通常为空）。"""
+    import win32gui as _wg
+
+    try:
+        r = _wg.GetWindowRect(hwnd)
+        _, nd = _read_detail_uia(hwnd, r[0], r[1], _no_fallback=True)
+        return len(nd) >= 5
+    except Exception:
+        return False
+
+
 def _print_window(hwnd: int):
     import win32gui
     import win32ui
@@ -837,14 +884,12 @@ def _find_detail_next_btn_offset(dh: int) -> tuple[int, int]:
 
     l, t, r, b = win32gui.GetWindowRect(dh)
     w, h = max(320, r - l), max(240, b - t)
-    base_x = int(round(w * 0.17))
-    base_y = h - int(round(h * 0.047))
     try:
         im = _print_window(dh).convert("L")
-        # 在底部工具栏中心线附近扫描 x ∈ [w*0.10, w*0.24] 的图标像素列（图标边框灰色像素 < 200）
+        # 底部工具栏中心线附近扫描 x ∈ [w*0.04, w*0.30] 的图标像素列（兼容旧版 x≈116 与 WebView2 新版 x≈48/72）
         y_band_top = max(0, h - int(round(h * 0.09)))
-        y_band_bot = min(h - 1, h - int(round(h * 0.02)))
-        xs = range(max(10, int(w * 0.10)), min(w - 10, int(w * 0.24)))
+        y_band_bot = min(h - 1, h - int(round(h * 0.03)))
+        xs = range(max(8, int(w * 0.04)), min(w - 10, int(w * 0.30)))
         col_counts = []
         for x in xs:
             cnt = 0
@@ -852,10 +897,8 @@ def _find_detail_next_btn_offset(dh: int) -> tuple[int, int]:
                 if im.getpixel((x, yy)) < 210:
                     cnt += 1
             col_counts.append((x, cnt))
-        # 「<」按钮通常在左侧约 13.5%w 处，「>」在约 17%w 处；找靠右且像素显著非零的簇中心
-        active_xs = [x for x, c in col_counts if c >= 4]
+        active_xs = [x for x, c in col_counts if c >= 2]
         if active_xs:
-            # 聚类相邻 x（间距 <= 10px 视为同一个按钮）
             clusters: list[list[int]] = []
             for x in active_xs:
                 if not clusters or x - clusters[-1][-1] > 12:
@@ -875,6 +918,9 @@ def _find_detail_next_btn_offset(dh: int) -> tuple[int, int]:
                 return next_x, next_y
     except Exception:
         pass
+    # 兜底：优先取较常见的比例（左侧 6%~17% 区域）
+    base_x = int(round(w * 0.11))
+    base_y = h - int(round(h * 0.047))
     return base_x, base_y
 
 
@@ -885,7 +931,63 @@ def _ocr_lines_2x(image, ocr=None, tessdata_dir: str | None = None) -> list[tupl
     return RapidOCRLocal.lines_from_image(image)
 
 
-def _read_detail_uia(render_hwnd: int, detail_left: int, detail_top: int) -> tuple[str, list[dict]]:
+def _ocr_to_uia_like_nodes(image, offset_x: int = 0, offset_y: int = 0) -> tuple[str, list[dict]]:
+    """把 RapidOCR 识别结果转换成与 _read_detail_uia 相同格式的 (full_text, nodes)。
+
+    额外处理两点：
+    - 将同一行中紧贴的「标签 + 值」（如 审批编号 2026xxx）拆成独立标签节点和值节点，便于 parse_windows_detail 配对；
+    - 将「XX的报销申请 审批中」这类合并行拆分出独立的状态词节点。
+    """
+    ocr_lines = _ocr_lines_2x(image)
+    nodes: list[dict] = []
+
+    def add_node(txt: str, box: tuple[int, int, int, int]):
+        t = txt.strip()
+        if not t:
+            return
+        # 拆分「标签 + 值」同行的情况
+        m_lbl = re.match(r"^(审批编号|审批单号|单据编号|提交时间|所在部门|付款事由|付款金额|付款日期|收款人全称|银行账号|开户行|费用金额|报销事由|报销类型|金额)\s*[:：]?\s*(.+)$", t)
+        if m_lbl and len(m_lbl.group(2).strip()) > 0:
+            lbl = m_lbl.group(1)
+            val = m_lbl.group(2).strip()
+            # 按比例估算标签与值的横向分界
+            w_total = max(10, box[2] - box[0])
+            ratio_l = max(0.25, min(0.6, len(lbl) / max(1, len(t))))
+            mid_x = int(box[0] + w_total * ratio_l)
+            nodes.append({"ct": 50020, "name": lbl, "rect": [box[0], box[1], mid_x - 4, box[3]]})
+            nodes.append({"ct": 50020, "name": val, "rect": [mid_x, box[1], box[2], box[3]]})
+            return
+        # 拆分尾部状态词（如「李梦圆19128803356的付款申请单审批中」）
+        for stw in STATUS_WORDS:
+            if t.endswith(stw) and len(t) > len(stw) and any(k in t for k in ("报销", "付款", "申请", "采购", "出差")):
+                main_part = t[: -len(stw)]
+                w_total = max(10, box[2] - box[0])
+                cut_x = int(box[0] + w_total * (len(main_part) / max(1, len(t))))
+                # 进一步把「XXX的YY申请单」拆成「申请人」+「单据标题」，兼容 parse_windows_detail 的配对
+                mt_title = re.match(r"^([\u4e00-\u9fa5A-Za-z0-9]{1,15})的(.{1,12}(?:申请|报销|审批).*)$", main_part)
+                if mt_title:
+                    who, what = mt_title.group(1), mt_title.group(2)
+                    cut2 = int(box[0] + (cut_x - box[0]) * (len(who) / max(1, len(main_part))))
+                    nodes.append({"ct": 50020, "name": who, "rect": [box[0], box[1], cut2 - 4, box[3]]})
+                    # sn 需要以「的报销/的付款」开头才能匹配 title_part_re
+                    nodes.append({"ct": 50020, "name": "的" + what, "rect": [cut2, box[1], cut_x - 4, box[3]]})
+                else:
+                    nodes.append({"ct": 50020, "name": main_part, "rect": [box[0], box[1], cut_x - 4, box[3]]})
+                nodes.append({"ct": 50020, "name": stw, "rect": [cut_x, box[1], box[2], box[3]]})
+                return
+        nodes.append({"ct": 50020, "name": t, "rect": list(box)})
+
+    for (l, t, r, b, txt) in ocr_lines:
+        add_node(txt, (l + offset_x, t + offset_y, r + offset_x, b + offset_y))
+
+    nodes.sort(key=lambda n: (round(n["rect"][1] / 8), n["rect"][0]))
+    full_text = " ".join(n["name"] for n in nodes)
+    return full_text, nodes
+
+
+def _read_detail_uia(render_hwnd: int, detail_left: int, detail_top: int, _no_fallback: bool = False) -> tuple[str, list[dict]]:
+    import win32gui as _wg
+
     from uiautomation.uiautomation import _AutomationClient
 
     inst = _AutomationClient.instance()
@@ -915,7 +1017,34 @@ def _read_detail_uia(render_hwnd: int, detail_left: int, detail_top: int) -> tup
             })
     except Exception:
         pass
-    return full_text, nodes
+    if len(nodes) >= 3:
+        return full_text, nodes
+    if _no_fallback:
+        return full_text, nodes
+
+    # WebView2 渲染兜底：用 PrintWindow 截图 + RapidOCR 读取（detail_left/top 对应的窗口左上角）
+    try:
+        target_hwnd = render_hwnd
+        if detail_left and detail_top:
+            # 找到包含 detail_left, detail_top 的顶层窗口（用于整窗截图并截取对应区域）
+            owner = _wg.GetAncestor(render_hwnd, 2)
+            if owner:
+                target_hwnd = owner
+        im = _print_window(target_hwnd)
+        wl, wt, wr, wb = _wg.GetWindowRect(target_hwnd)
+        # 渲染句柄相对窗口左上角的偏移
+        rr = _wg.GetWindowRect(render_hwnd)
+        ox = rr[0] - wl if target_hwnd != render_hwnd else 0
+        oy = rr[1] - wt if target_hwnd != render_hwnd else 0
+        # 裁剪出渲染句柄对应的区域（避免截到标题栏按钮）
+        crop_w = max(50, rr[2] - rr[0])
+        crop_h = max(50, rr[3] - rr[1])
+        sub_im = im.crop((max(0, ox), max(0, oy), min(im.width, max(0, ox) + crop_w), min(im.height, max(0, oy) + crop_h)))
+        # 使 OCR 节点的坐标系与 detail_left/top 保持一致（即 [0,0] 对应窗口左上角）
+        ft_o, nd_o = _ocr_to_uia_like_nodes(sub_im, offset_x=(wl - detail_left) + max(0, ox), offset_y=(wt - detail_top) + max(0, oy))
+        return ft_o, nd_o
+    except Exception:
+        return full_text, nodes
 
 
 def _visible_anchor_y(nodes: list[dict]) -> tuple | None:
@@ -1018,13 +1147,35 @@ def _find_download_icon_rect(dh: int, rh: int, cy: int, row_rect: list[int]) -> 
         dl, dt, _, _ = __import__("win32gui").GetWindowRect(dh)
         rel = [int(r.left - dl), int(r.top - dt), int(r.right - dl), int(r.bottom - dt)]
         w, h = rel[2] - rel[0], rel[3] - rel[1]
-        # 宽度按详情窗口实际宽度动态计算（在窗口右半侧查找下载图标，兼容窄窗口与宽屏）
         _dw_rect = __import__("win32gui").GetWindowRect(dh)
         win_width = max(400, _dw_rect[2] - _dw_rect[0])
-        if 10 <= w <= 24 and 10 <= h <= 24 and abs((rel[1] + rel[3]) / 2 - cy) <= 14 and rel[0] > int(win_width * 0.52):
+        if 10 <= w <= 28 and 10 <= h <= 28 and abs((rel[1] + rel[3]) / 2 - cy) <= 14 and rel[0] > int(win_width * 0.45):
             icons.append(tuple(rel))
     icons.sort(key=lambda x: x[0])
     if not icons:
+        # WebView2 模式 UIA 无 ImageControl 节点：在行右侧区域按颜色/暗色图标列扫描下载按钮位置
+        try:
+            im = _print_window(dh).convert("L")
+            w_img, _ = im.size
+            y1, y2 = max(0, cy - 12), min(im.height - 1, cy + 12)
+            best_cols = []
+            for x in range(max(100, int(w_img * 0.5)), w_img - 30):
+                dark = sum(1 for yy in range(y1, y2) if im.getpixel((x, yy)) < 175)
+                if dark >= 4:
+                    best_cols.append(x)
+            if best_cols:
+                # 下载图标一般是一组图标中最靠右的一个（右侧通常依次为 预览/下载 或 下载/收藏）
+                clusters: list[list[int]] = []
+                for x in best_cols:
+                    if not clusters or x - clusters[-1][-1] > 14:
+                        clusters.append([x])
+                    else:
+                        clusters[-1].append(x)
+                c = clusters[0] if len(clusters) == 1 else clusters[-1]
+                cx = sum(c) / len(c)
+                return (int(cx - 10), cy - 10, int(cx + 10), cy + 10)
+        except Exception:
+            pass
         return None
     if len(icons) == 1:
         return icons[0]
@@ -1352,11 +1503,9 @@ def _download_declared_attachments(
                         icx = (icon_rect[0] + icon_rect[2]) // 2
                         icy = (icon_rect[1] + icon_rect[3]) // 2
                         heartbeat(f"缓存未命中，正在下载附件 {idx + 1}/{len(decls)}：{safe_name}")
-                        user32.SetCursorPos(dl + icx, dt + icy)
-                        time.sleep(0.3)
                         rh_now = _get_render_hwnd(dh) or rh
-                        _post_click_screen_on_render(rh_now, dl + icx, dt + icy)
-                        user32.SetCursorPos(cur_saved.x, cur_saved.y)
+                        _smart_click_screen(dl + icx, dt + icy, rh_now if _uia_available_on_hwnd(rh_now) else None, dh)
+                        time.sleep(0.3)
                         if _save_via_dialog(target_file, timeout_sec=12.0):
                             got_path = target_file
                             consecutive_failures = 0
@@ -1468,7 +1617,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         pending_list_rh = 0           # 承载待处理列表的 Chrome_RenderWidgetHostHWND
 
         def _collect_work_rh_list() -> list[int]:
-            """收集所有可见的工作台/审批列表渲染句柄（主窗口内嵌 + 独立 WXworkWindow）。"""
+            """收集所有可见的工作台/审批列表渲染句柄（仅用于兼容旧版 CEF 检查）。"""
             rhs: list[int] = []
             main_rhs: list[int] = []
             win32gui.EnumChildWindows(
@@ -1481,7 +1630,6 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 rh = _get_render_hwnd(wh)
                 if rh and rh not in rhs:
                     rhs.append(rh)
-            # 只保留尺寸足够、且当前在屏幕内的渲染句柄
             valid = []
             for rh in rhs:
                 try:
@@ -1492,118 +1640,181 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                     pass
             return valid
 
+        # WebView2 模式下列表渲染不暴露独立窗口句柄，统一以「显示列表的主窗口」作为列表宿主
+        list_state: dict = {"mode": "uiia", "rh": 0, "owner": main_hwnd}
+
+        def _main_ocr() -> tuple[list, int, int, str]:
+            im = _print_window(main_hwnd)
+            ml, mt, _, _ = win32gui.GetWindowRect(main_hwnd)
+            lines = _ocr_lines_2x(im, ocr, tess_dir)
+            ft = " ".join(x[4] for x in lines)
+            return lines, ml, mt, ft
+
+        def _is_pending_list_text(t: str) -> bool:
+            in_app = ("我收到的" in t or "我收到" in t) and "待处理" in t and ("已处理" in t)
+            list_view = (("模板名称" in t and ("到达日期" in t or "申请人" in t)) or "暂无待处理" in t or "暂无数据" in t
+                         or (in_app and "审批中" in t))
+            return bool(in_app and list_view)
+
         def _find_pending_list_target() -> tuple[int, int, str, list[dict]]:
-            """若已显示「待处理」列表（含「审批中」单据行或官方待办为 0），返回 (owner, rh, text, nodes)。"""
+            """兼容 CEF UIA 与 WebView2 OCR 双模式判断「待处理」列表页。"""
+            # 先查旧版独立/内嵌渲染句柄（轻量、不抢光标）
             for rh in _collect_work_rh_list():
                 try:
                     r = win32gui.GetWindowRect(rh)
-                    ft, nd = _read_detail_uia(rh, r[0], r[1])
+                    ft, nd = _read_detail_uia(rh, r[0], r[1], _no_fallback=True)
                     t = ft or ""
-                    if "我收到的" in t and "待处理" in t and "已处理" in t:
-                        # 判断当前主区域是否已经在待处理列表页：有「模板名称 / 到达日期」表头即为列表页
-                        if ("模板名称" in t and "到达日期" in t) or "暂无待处理" in t or "暂无数据" in t:
-                            owner = win32gui.GetAncestor(rh, 2)  # GA_ROOT
-                            return owner or main_hwnd, rh, t, nd
+                    if _is_pending_list_text(t):
+                        list_state.update({"mode": "uia", "rh": rh, "owner": win32gui.GetAncestor(rh, 2) or main_hwnd})
+                        owner = list_state["owner"]
+                        return owner, rh, t, nd
                 except Exception:
                     continue
+            # 再查独立 WXworkWindow（含独立待处理弹窗）
+            for wh in _find_windows_by_class("WXworkWindow"):
+                try:
+                    wr = win32gui.GetWindowRect(wh)
+                    if wr[0] < -10000 or wr[2] - wr[0] < 400:
+                        continue
+                    wft, wnd = _read_detail_uia(wh, wr[0], wr[1], _no_fallback=True)
+                    if _is_pending_list_text(wft or ""):
+                        list_state.update({"mode": "uia", "rh": wh, "owner": wh})
+                        return wh, wh, wft, wnd
+                except Exception:
+                    continue
+            # 最后查主窗口纯截图 OCR（新版 WebView2 兼容模式）
+            try:
+                lines, ml, mt, ft = _main_ocr()
+                if _is_pending_list_text(ft):
+                    list_state.update({"mode": "ocr", "rh": 0, "owner": main_hwnd})
+                    nd = [{"name": txt, "ct": 50020, "rect": [l, t, r, b]} for (l, t, r, b, txt) in lines]
+                    return main_hwnd, main_hwnd, ft, nd
+            except Exception:
+                pass
             return 0, 0, "", []
 
+        def _click_main_rel(rel_x: int, rel_y: int):
+            """点击主窗口内相对坐标（相对窗口左上角）：CEF 可用 UIA/PostMessage，否则用屏幕物理点击。"""
+            ml, mt, _, _ = win32gui.GetWindowRect(main_hwnd)
+            sx, sy = ml + int(rel_x), mt + int(rel_y)
+            # 主窗口内嵌 CEF 若 UIA 可读，用后台消息点击；WebView2 一律用物理点击
+            wrhs = _collect_work_rh_list()
+            target_rh = 0
+            for r_h in wrhs:
+                try:
+                    rr = win32gui.GetWindowRect(r_h)
+                    if rr[0] <= sx <= rr[2] and rr[1] <= sy <= rr[3] and _uia_available_on_hwnd(r_h):
+                        target_rh = r_h
+                        break
+                except Exception:
+                    pass
+            if target_rh:
+                _post_click_screen_on_render(target_rh, sx, sy)
+            else:
+                try:
+                    win32gui.SetForegroundWindow(main_hwnd)
+                except Exception:
+                    pass
+                time.sleep(0.2)
+                _physical_click_screen(sx, sy)
+
         def _navigate_to_official_pending():
-            """自动把企业微信从任意页面（最小化 / 聊天页 / 全部应用宫格页 / 发起申请页）导航到官方「待处理」列表。"""
-            for step in range(6):
+            """自动导航到官方「待处理」列表，兼容 CEF UIA 与 WebView2 纯视觉两种界面形态。"""
+            for step in range(8):
                 guard()
                 owner, rh, ft, nd = _find_pending_list_target()
-                if rh:
+                if ft and _is_pending_list_text(ft):
                     return owner, rh, ft, nd
 
-                # 看当前有哪些工作台/审批渲染窗口
-                wrhs = _collect_work_rh_list()
-                active_rh = 0
-                active_text = ""
-                for cand_rh in wrhs:
-                    try:
-                        cr = win32gui.GetWindowRect(cand_rh)
-                        c_ft, _ = _read_detail_uia(cand_rh, cr[0], cr[1])
-                    except Exception:
-                        continue
-                    if "发起申请" in (c_ft or "") or "我收到的" in (c_ft or ""):
-                        active_rh, active_text = cand_rh, c_ft or ""
-                        break
+                lines, ml, mt, m_ft = _main_ocr()
+                # 是否已经在「审批」应用内（左侧有 发起申请/我收到的 菜单）
+                left_menu = [(l, (t + bb) // 2, txt.strip()) for (l, t, rr, bb, txt) in lines if l < 170 and 50 < t < 460]
+                has_approval_menu = any(("我收到" in txt or "发起申请" in txt or "抄送我的" in txt) for _, _, txt in left_menu)
 
-                if active_rh:
-                    # 已经在「审批」应用内（例如停在发起申请页），点左侧菜单「待处理」
-                    # 先用 OCR 在渲染窗口截图上找「我收到的」精确客户区位置，「待处理」在其下方约 34px
-                    click_cx, click_cy = 60, 154
-                    try:
-                        rim = _print_window(active_rh)
-                        rlines = _ocr_lines_2x(rim, ocr, tess_dir)
-                        menu_items = sorted(
-                            [(l, (t + bb) // 2, max(12, bb - t), txt) for (l, t, rr, bb, txt) in rlines if l < 160 and ("我收到" in txt or "发起申请" in txt)],
-                            key=lambda x: x[1],
-                        )
-                        if menu_items:
-                            l_cx, cy_m, line_h, matched_txt = menu_items[0]
-                            # 菜单行距约为文字高度的 3.2 倍，按行高动态偏移以自适应 DPI 缩放
-                            off = line_h * (1.8 if "我收到" in matched_txt else 3.6)
-                            click_cx = l_cx + int(line_h * 0.8)
-                            click_cy = int(round(cy_m + off))
-                    except Exception:
-                        pass
-                    heartbeat("正在从审批菜单切换到「待处理」列表…")
-                    _post_click(active_rh, click_cx, click_cy)
+                if has_approval_menu:
+                    # 直接找左侧菜单里精确的「待处理」文字点击
+                    thit = next(((l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 170 and txt.strip().startswith("待处理")), None)
+                    if thit:
+                        l, t, rr, bb = thit
+                        click_x = (l + min(rr, l + 55)) // 2
+                        click_y = (t + bb) // 2
+                    else:
+                        # 按「我收到的」行高动态偏移一格
+                        wol = next(((l, (t + bb) // 2, bb - t) for (l, t, rr, bb, txt) in left_menu if "我收到" in txt), None)
+                        if wol:
+                            click_x, click_y = wol[0] + 15, wol[1] + max(25, int(wol[2] * 1.8))
+                        else:
+                            click_x, click_y = 105, 190
+                    heartbeat("正在从审批左侧菜单点击「待处理」…")
+                    _click_main_rel(click_x, click_y)
                     time.sleep(3.0)
                     continue
 
-                # 不在审批应用内：判断当前主窗口是否在工作台「全部应用」宫格页
-                work_rh = 0
-                for cand_rh in wrhs:
-                    try:
-                        cr = win32gui.GetWindowRect(cand_rh)
-                        c_ft, _ = _read_detail_uia(cand_rh, cr[0], cr[1])
-                    except Exception:
-                        c_ft = ""
-                    if "智能文档" in (c_ft or "") or "全部应用" in (c_ft or "") or "行业资讯" in (c_ft or ""):
-                        work_rh = cand_rh
-                        break
+                # 工作台宫格页：找「审批」卡片（文字精确为「审批」，排除顶部标签栏与左栏）
+                ap_card = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if txt.strip() in ("审批", "审批申请") and l > 65 and t > 85]
+                if ap_card:
+                    l, t, rr, bb = sorted(ap_card, key=lambda x: (x[1], x[0]))[0]
+                    # 兼容竖排卡片（图标在文字上方）与横排卡片（图标在文字左侧）：直接点击文字中心最稳妥
+                    heartbeat("正在工作台中找到并点击「审批」应用…")
+                    _click_main_rel((l + rr) // 2, (t + bb) // 2)
+                    time.sleep(4.5)
+                    continue
 
-                if work_rh:
-                    # 通过 OCR 找「审批」应用图标（文字上方 14px 处就是图标中心）
-                    heartbeat("正在工作台「全部应用」中定位并打开「审批」应用…")
-                    try:
-                        wim = _print_window(work_rh)
-                        wlines = _ocr_lines_2x(wim, ocr, tess_dir)
-                    except Exception:
-                        wlines = []
-                    # 审批图标文字候选（排除顶部「审批管理」之类）
-                    ap_cands = [(l, t, rr, bb) for (l, t, rr, bb, txt) in wlines if txt.strip() in ("审批", "审批申请") and l > 60 and t > 150]
-                    if ap_cands:
-                        l, t, rr, bb = sorted(ap_cands, key=lambda x: (x[1], x[0]))[0]
-                        _post_click(work_rh, (l + rr) // 2 + 10, t - 12)
-                        time.sleep(4.0)
-                        continue
+                # 顶部标签栏已有打开的「审批」页签（y < 45）
+                top_tab = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if t < 45 and l > 55 and txt.strip() in ("审批", "审批 ")]
+                if top_tab:
+                    l, t, rr, bb = top_tab[0]
+                    heartbeat("正在切换到顶部已打开的「审批」标签页…")
+                    _click_main_rel((l + rr) // 2, (t + bb) // 2)
+                    time.sleep(3.5)
+                    continue
 
-                # 当前不在工作台页（可能在聊天页或主窗口刚恢复），点击左侧主导航栏「工作台」
+                # 兜底：点击左侧导航栏「工作台」（文字上方图标）
                 heartbeat("正在打开左侧导航栏「工作台」…")
-                try:
-                    im_nav = _print_window(main_hwnd)
-                    nav_lines = _ocr_lines_2x(im_nav, ocr, tess_dir)
-                    rail_hits = [(l, t, rr, bb) for (l, t, rr, bb, txt) in nav_lines if l < 80 and "工作台" in txt and t > 80]
-                    if rail_hits:
-                        l, t, rr, bb = rail_hits[0]
-                        # 图标中心在文字上方约 15px
-                        _post_click(main_hwnd, (l + rr) // 2, max(10, t - 15))
-                    else:
-                        ml, mt, mr, mb = win32gui.GetWindowRect(main_hwnd)
-                        _post_click(main_hwnd, max(15, int((mr - ml) * 0.028)), int((mb - mt) * 0.7))
-                except Exception:
-                    ml, mt, mr, mb = win32gui.GetWindowRect(main_hwnd)
-                    _post_click(main_hwnd, max(15, int((mr - ml) * 0.028)), int((mb - mt) * 0.7))
+                rail = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 65 and "工作台" in txt and t > 80]
+                if rail:
+                    l, t, rr, bb = rail[0]
+                    _click_main_rel((l + rr) // 2, max(40, t - 15))
+                else:
+                    mw, mh_h = win32gui.GetWindowRect(main_hwnd)[2] - ml, win32gui.GetWindowRect(main_hwnd)[3] - mt
+                    _click_main_rel(max(15, int(mw * 0.028)), int(mh_h * 0.7))
                 time.sleep(3.0)
 
             return _find_pending_list_target()
 
+        # 解析待处理列表中的所有「审批中」行坐标，返回 (cy, cx) 列表（cx/cy 为屏幕绝对坐标）
+        def _get_pending_rows() -> list[tuple[int, int]]:
+            rows: list[tuple[int, int]] = []
+            if list_state.get("mode") == "uia":
+                rh_use = list_state.get("rh") or pending_list_rh
+                try:
+                    r0 = win32gui.GetWindowRect(rh_use)
+                    _, nds = _read_detail_uia(rh_use, r0[0], r0[1])
+                    for n in nds:
+                        if n.get("name") == "审批中" and _has_rect(n.get("rect") or []):
+                            rr = n["rect"]
+                            cy = int(round(r0[1] + (rr[1] + rr[3]) / 2))
+                            cx = int(r0[0] + max(45, rr[0] - 45))
+                            rows.append((cy, cx))
+                except Exception:
+                    rows = []
+            if not rows:
+                # OCR 模式：在主窗口找审批中卡片行
+                lines, ml, mt, _ = _main_ocr()
+                hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if "审批中" in txt and l > 165]
+                hits.sort(key=lambda x: x[1])
+                for (l, t, rr, bb, txt) in hits:
+                    cy = mt + (t + bb) // 2
+                    # 点击该行标题区域（若整行合并了状态词，点行中间偏左的位置）
+                    row_w = max(40, min(rr - l, 260))
+                    cx = ml + l + int(row_w * 0.35)
+                    if rows and abs(rows[-1][0] - cy) < 40:
+                        continue  # 同一行多个块去重
+                    rows.append((cy, cx))
+            return rows
+
         pending_list_owner_hwnd, pending_list_rh, w_full, w_nodes = _navigate_to_official_pending()
-        if not pending_list_rh:
+        if not (w_full or pending_list_rh):
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_CARDS",
                 "count": 0, "run_id": "",
@@ -1611,28 +1822,6 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             })
             _save_status(job_dir, st)
             return st
-
-        # 解析待处理列表中的所有「审批中」行坐标（以 render_hwnd 屏幕左上角为相对原点，内嵌/独立通用）
-        def _get_pending_rows() -> list[tuple[int, int]]:
-            r0 = win32gui.GetWindowRect(pending_list_rh)
-            _, nds = _read_detail_uia(pending_list_rh, r0[0], r0[1])
-            rows: list[tuple[int, int]] = []
-            for n in nds:
-                if n.get("name") == "审批中" and _has_rect(n.get("rect") or []):
-                    rr = n["rect"]
-                    cy = int(round((rr[1] + rr[3]) / 2))
-                    tx = max(45, int(rr[0]) - 45)
-                    ty = cy
-                    # 严格限制点击在列表左侧标题区（相对渲染区 x 在 40~480），绝不碰右侧「同意/驳回」按钮
-                    if 40 <= tx <= 480:
-                        rows.append((ty, tx))
-            rows.sort()
-            # 按 y 相近去重
-            dedup: list[tuple[int, int]] = []
-            for y0, x0 in rows:
-                if not dedup or abs(y0 - dedup[-1][0]) > 40:
-                    dedup.append((y0, x0))
-            return dedup
 
         pending_rows = _get_pending_rows()
         m_tot = re.search(r"待处理\s*(\d+)", w_full or "")
@@ -1663,7 +1852,11 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
 
         first_ty, first_tx = pending_rows[0]
         guard()
-        _post_click_screen_on_render(pending_list_rh, win32gui.GetWindowRect(pending_list_rh)[0] + first_tx, win32gui.GetWindowRect(pending_list_rh)[1] + first_ty)
+        if list_state.get("mode") == "uia":
+            r0f = win32gui.GetWindowRect(pending_list_rh)
+            _post_click_screen_on_render(pending_list_rh, first_tx if first_tx > r0f[0] else r0f[0] + first_tx, first_ty if first_ty > r0f[1] else r0f[1] + first_ty)
+        else:
+            _smart_click_screen(first_tx, first_ty, None, main_hwnd)
         for _ in range(24):
             time.sleep(0.5)
             guard()
@@ -1714,7 +1907,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         reached_list_end = True
                         break
                     rr0 = win32gui.GetWindowRect(pending_list_rh)
-                    _post_click_screen_on_render(pending_list_rh, rr0[0] + p_rows[0][1], rr0[1] + p_rows[0][0])
+                    if list_state.get("mode") == "uia":
+                        _post_click_screen_on_render(pending_list_rh, rr0[0] + p_rows[0][1], rr0[1] + p_rows[0][0])
+                    else:
+                        _smart_click_screen(p_rows[0][1], p_rows[0][0], None, main_hwnd)
                     time.sleep(3.5)
                     cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
                     if not cefs:
@@ -1762,7 +1958,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                     reached_list_end = True
                     return True
                 off_x, off_y = _find_detail_next_btn_offset(detail_hwnd)
-                _post_click_screen_on_render(rh_c, dl_c + off_x, dt_c + off_y)
+                _smart_click_screen(dl_c + off_x, dt_c + off_y, rh_c if _uia_available_on_hwnd(rh_c) else None, detail_hwnd)
                 for _ in range(12):
                     time.sleep(0.8)
                     guard()
