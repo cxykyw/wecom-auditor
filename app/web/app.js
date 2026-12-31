@@ -20,6 +20,8 @@ const state = {
   aiStatus: null,
   aiLoading: false,
   aiError: '',
+  pureAi: null,           // { saved, pending, job, code }
+  pureAiError: '',
   aiShowGuide: false,
   openReviewIds: new Set(),
 };
@@ -79,7 +81,15 @@ function switchPage(page) {
   if (page === 'runs') loadRuns();
   if (page === 'workbench') { loadRunsSelect(); loadApprovals(); }
   if (page === 'import') refreshMacStatus();
+  if (page === 'compare') {
+    const fr = document.getElementById('compareFrame');
+    if (fr && !fr.getAttribute('src')) fr.setAttribute('src', fr.dataset.src || '/compare.html');
+  }
   try { history.replaceState(null, '', '#' + page); } catch (e) {}
+}
+
+function openCompareInNewTab() {
+  window.open('/compare.html', '_blank');
 }
 
 function saveReviewer() {
@@ -103,10 +113,14 @@ async function init() {
     document.getElementById('impFileList').textContent = files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '';
   });
   const hashPage = (location.hash || '').replace(/^#/, '');
-  if (['workbench', 'runs'].includes(hashPage)) switchPage(hashPage);
+  if (['workbench', 'runs', 'compare'].includes(hashPage)) switchPage(hashPage);
   const wantApproval = new URLSearchParams(location.search).get('approval');
   if (wantApproval) { state.selectedApprovalId = wantApproval; await loadDetail(wantApproval); renderApprovalList((await api('/api/approvals?pending_only=1')).approvals || []); }
+  if (new URLSearchParams(location.search).get('schedule') === '1') openScheduleModal();
+  if (new URLSearchParams(location.search).get('notify') === '1') openNotifyModal();
   setInterval(pollTick, 1100);
+  setInterval(pollSchedulePill, 60000);
+  pollSchedulePill();
   resumeLiveFetchIfRunning();
 }
 
@@ -377,38 +391,59 @@ function renderApprovalList(items) {
   const rpaId = state.runnerSnap && state.runnerSnap.current_approval_id;
   if (!items.length) { box.innerHTML = '<div class="empty-state" style="padding:35px">无符合条件的审批</div>'; return; }
   box.innerHTML = items.map(a => {
-    const isBad = (a.exception_count || 0) > 0 || ['FAILED', 'BLOCKED'].includes(a.pipeline_status);
-    const isWarn = !isBad && (a.review_count || 0) > 0;
-    const dotCls = isBad ? 'dot-danger' : (isWarn ? 'dot-warn' : 'dot-none');
+    const st = listStateOf(a);
     const isRpa = rpaId && rpaId === a.external_approval_id;
     const stRaw = String(a.submit_time || '').replace('T', ' ');
     const tm = stRaw.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}:\d{2})/);
     const nowD = new Date();
     const isToday = tm && Number(tm[1]) === nowD.getFullYear() && Number(tm[2]) === nowD.getMonth() + 1 && Number(tm[3]) === nowD.getDate();
     const timeLabel = tm ? (isToday ? tm[4] : `${Number(tm[2])}-${Number(tm[3])} ${tm[4]}`) : '';
-    const timeTag = timeLabel ? `<span class="ap-time-tag">${esc(timeLabel)}</span>` : '';
-    const amtTag = amountListTagHtml(a);
     return `<div class="ap-item ${a.id === state.selectedApprovalId ? 'selected' : ''} ${isRpa ? 'rpa-active' : ''}" onclick="selectApproval('${a.id}')">
-      <div class="ap-line1"><span class="status-dot ${dotCls}"></span><span class="ap-title">${esc(approvalTitle(a))}</span>${timeTag}<b class="ap-amt">¥${fmtAmt(a.amount)}</b></div>
-      <div class="ap-line2"><span class="ap-dept">${esc(a.department || '')}</span>${amtTag}</div>
+      <div class="ap-row1">
+        <span class="ap-title">${esc(approvalTitle(a))}</span>
+        <b class="ap-amt ${st.code === 'red' ? 'red' : ''}">¥${fmtAmt(a.amount)}</b>
+      </div>
+      <div class="ap-row2">
+        <span class="ap-meta"><span class="ap-dept">${esc(a.department || '')}</span>${timeLabel ? `<span class="ap-dot-sep">·</span><span class="ap-time-tag">${esc(timeLabel)}</span>` : ''}</span>
+        <span class="ap-status-pill ${st.code}" title="${esc(st.reason || '')}">${esc(st.label)}</span>
+      </div>
     </div>`;
   }).join('');
 }
 
+function listStateOf(a) {
+  if (a.list_status && a.list_status.code) return a.list_status;
+  const am = a.amount_status || '';
+  const invWarn = !!a.invoice_warning;
+  const sheetWarn = !!a.amount_sheet_warning;
+  if ((a.exception_count || 0) > 0 || ['FAILED', 'BLOCKED'].includes(a.pipeline_status) || am === 'MISMATCH') {
+    const diff = am === 'MISMATCH' && a.amount_diff ? `金额差异（差额 ¥${a.amount_diff}）` : '';
+    const why = [diff, invWarn ? '有发票号码重复警告' : '', (a.review_count || 0) > 0 ? `${a.review_count} 项待复核` : ''].filter(Boolean).join('；');
+    return { code: 'red', label: '存在差异', reason: why || '存在异常/差异' };
+  }
+  if ((a.review_count || 0) > 0 || invWarn || sheetWarn || a.pipeline_status === 'MANUAL_REVIEW' || ['REVIEW', 'ERROR', '', 'PENDING'].includes(am)) {
+    const why = [sheetWarn ? '多工作表疑似历史/脏数据（金额按匹配表一致，请人工确认）' : '', invWarn ? '发票号码重复警告' : '', (a.review_count || 0) > 0 ? `${a.review_count} 项待复核` : '', am === 'REVIEW' ? '金额待核对' : ''].filter(Boolean).join('；');
+    return { code: 'yellow', label: '可能有异常', reason: why || '有待确认项' };
+  }
+  if (am === 'PASS') return { code: 'green', label: '金额一致', reason: '金额核对一致，无待处理异常' };
+  return { code: 'yellow', label: '可能有异常', reason: '金额不适用或尚未核验' };
+}
+
 function amountListTagHtml(a) {
   const st = a.amount_status || '';
-  if (st === 'PASS') return '<span class="amt-list-tag ok">金额一致</span>';
+  const warnTag = a.amount_sheet_warning ? `<span class="amt-list-tag warn" title="${esc(a.amount_warning_text || '多工作表可疑脏数据警告，请人工确认')}">多表警告</span>` : '';
+  if (st === 'PASS') return '<span class="amt-list-tag ok">金额一致</span>' + warnTag;
   if (st === 'MISMATCH') {
     const diffTxt = a.amount_diff ? ` 差¥${fmtAmt(a.amount_diff)}` : '';
-    return `<span class="amt-list-tag bad">不一致${diffTxt}</span>`;
+    return `<span class="amt-list-tag bad">不一致${diffTxt}</span>` + warnTag;
   }
   if (st === 'REVIEW' || st === 'ERROR') {
     if (a.amount_receipt_sum && a.amount_diff && Math.abs(Number(a.amount_diff)) >= 0.01) {
-      return `<span class="amt-list-tag warn">差¥${fmtAmt(a.amount_diff)}</span>`;
+      return `<span class="amt-list-tag warn">差¥${fmtAmt(a.amount_diff)}</span>` + warnTag;
     }
-    return '<span class="amt-list-tag warn">待核对</span>';
+    return '<span class="amt-list-tag warn">待核对</span>' + warnTag;
   }
-  if (st === 'NOT_APPLICABLE') return '<span class="amt-list-tag muted">金额不适用</span>';
+  if (st === 'NOT_APPLICABLE') return '<span class="amt-list-tag muted">金额不适用</span>' + warnTag;
   return `<span class="ap-st-muted">${esc(a.status || '')}</span>`;
 }
 
@@ -438,16 +473,19 @@ function switchDetailTab(tab) {
 }
 
 let aiPollTimer = null;
+let pureAiTimer = null;
 function stopAiPolling() {
   if (aiPollTimer) { clearTimeout(aiPollTimer); aiPollTimer = null; }
+  if (pureAiTimer) { clearTimeout(pureAiTimer); pureAiTimer = null; }
 }
 
 async function loadDetail(id, silent = false) {
   stopAiPolling();
   try {
-    const [d, ai] = await Promise.all([
+    const [d, ai, pure] = await Promise.all([
       api('/api/approvals/' + encodeURIComponent(id)),
       api('/api/approvals/' + encodeURIComponent(id) + '/ai-review').catch(() => null),
+      api('/api/approvals/' + encodeURIComponent(id) + '/pure-ai').catch(() => null),
     ]);
     state.detail = d;
     state.savedAiReview = ai && ai.saved && !ai.saved.is_demo ? ai.saved : null;
@@ -455,6 +493,9 @@ async function loadDetail(id, silent = false) {
     state.aiError = '';
     state.aiLoading = false;
     state.aiPending = !!(ai && ai.pending);
+    state.pureAi = pure || { saved: null, pending: false, code: {} };
+    state.pureAiError = (pure && pure.cross_error) || (pure && pure.job && pure.job.status === 'error' && pure.pending === false && !pure.saved ? (pure.job.error || '') : '');
+    if (needPollPure(state.pureAi)) pollPureAi(id);
     if (ai && ai.ai_config) state.aiStatus = ai.ai_config;
     renderDetailHeader();
     renderDetailBody();
@@ -790,8 +831,11 @@ function renderNativeDetail(d) {
     return `${card}<div class="wc-child-box" id="arch-children-${esc(a.id)}" style="margin:4px 0 10px 12px">${kidsHtml}</div>`;
   }).join('') : '<div class="wc-none">无</div>';
 
-  return `<div id="amountAuditSlot">${renderAmountAuditBlock(d)}</div>
-    <div id="aiInlineSlot">${renderAiInlineBlock()}</div>
+  return `<div class="cmp-side-wrap">
+      <div class="cmp-side-col">${renderAmountAuditBlock(d)}</div>
+      <div class="cmp-side-col" id="pureAiCol">${renderPureAiBlock(d)}</div>
+    </div>
+    <div id="crossAuditSlot">${renderCrossAuditBlock(d)}</div>
     <div class="wc-form-card" style="margin-top:10px">
       ${rowsHtml}
       <div class="wc-frow wc-frow-att"><div class="wc-flabel">${attLabel}</div><div class="wc-fval">${bizHtml}</div></div>
@@ -802,6 +846,224 @@ function renderNativeDetail(d) {
 
 function isReviewOpen(r) {
   return r.review_decision && r.review_decision !== '补充说明';
+}
+
+const KIND_LABEL_MAP = { invoice: '发票', paper_ticket: '纸质车票', itinerary: '行程单', receipt: '付款凭证', payment_code: '收款码', other: '其他', unknown: '未识别' };
+
+async function runPureAi(force = true) {
+  if (!state.detail) return;
+  const aid = state.detail.approval.id;
+  state.pureAiError = '';
+  try {
+    await postJson('/api/approvals/' + encodeURIComponent(aid) + '/pure-ai', { force, skip_vision_cache: false });
+    state.pureAi = { ...(state.pureAi || {}), pending: true, job: { stage_label: 'AI 正在启动整单解析…' } };
+    const el = document.getElementById('pureAiCol');
+    if (el) el.innerHTML = renderPureAiBlock(state.detail);
+    pollPureAi(aid);
+  } catch (e) {
+    state.pureAiError = e.message || '启动失败';
+    const el = document.getElementById('pureAiCol');
+    if (el) el.innerHTML = renderPureAiBlock(state.detail);
+  }
+}
+
+function needPollPure(st) {
+  if (!st) return false;
+  if (st.pending || st.cross_pending) return true;
+  if (st.saved && !st.cross && !st.cross_error) return true;
+  return false;
+}
+
+function pollPureAi(aid) {
+  if (pureAiTimer) { clearTimeout(pureAiTimer); pureAiTimer = null; }
+  pureAiTimer = setTimeout(async () => {
+    if (state.selectedApprovalId !== aid) return;
+    try {
+      const st = await api('/api/approvals/' + encodeURIComponent(aid) + '/pure-ai');
+      if (state.selectedApprovalId !== aid) return;
+      state.pureAi = st;
+      state.pureAiError = st.cross_error || '';
+      const el = document.getElementById('pureAiCol');
+      if (el && state.detail) el.innerHTML = renderPureAiBlock(state.detail);
+      const crossEl = document.getElementById('crossAuditSlot');
+      if (crossEl && state.detail) crossEl.innerHTML = renderCrossAuditBlock(state.detail);
+      if (needPollPure(st)) pollPureAi(aid);
+    } catch (e) {
+      pollPureAi(aid);
+    }
+  }, 2500);
+}
+
+function renderCrossAuditBlock(d) {
+  const st = state.pureAi || {};
+  const c = st.cross;
+  const err = state.pureAiError || st.cross_error || '';
+  const head = `<div class="cross-head">
+      <div class="cross-title">交叉验证结论 <span class="cross-sub">代码线 + 独立AI线 → 最终 AI 仲裁</span></div>
+      <div class="amt-head-right">${c ? '<span class="amt-badge ' + (c.result.recommended_verdict==='match'?'ok':(c.result.recommended_verdict==='mismatch'?'bad':'warn')) + '">建议：' + (c.result.recommended_verdict==='match'?(c.result.warning?'通过（带警告）':'通过'):(c.result.recommended_verdict==='mismatch'?'不通过':'待确认')) + '</span><button class="link-btn" onclick="runPureAi(true)">重新生成</button>' : ''}</div>
+    </div>`;
+  if (st.cross_pending || (!c && st.saved)) {
+    const txt = st.cross_pending ? '交叉验证 AI 正在对比代码线与纯 AI 线的结论差异…' : '纯 AI 线已出结果，等待代码核验线结果就绪后自动交叉验证…';
+    return `<div class="cross-card">${head}<div class="cross-wait">${txt}</div></div>`;
+  }
+  if (err && !c) {
+    return `<div class="cross-card">${head}<div class="pa-err-line">交叉验证异常：${esc(err)}（可点击右上角「重新解析」）</div></div>`;
+  }
+  if (!c || !c.result) {
+    return `<div class="cross-card">${head}<div class="cross-wait">代码核验与纯 AI 独立解析均完成后，这里会自动给出交叉验证解读（可在上方手动点「立即运行」先跑纯 AI 线）。</div></div>`;
+  }
+  const r = c.result;
+  const agMap = { same: ['两线结论一致', 'ag-same'], minor: ['方向一致·细节有差', 'ag-minor'], conflict: ['两方结论分歧', '（conflict → 见下方分析）', 'ag-conflict'] };
+  const agLabel = r.agreement === 'same' ? '两线结论一致' : (r.agreement === 'minor' ? '方向一致·细节有差' : '两线结论分歧');
+  const agCls = r.agreement === 'same' ? 'ag-same' : (r.agreement === 'minor' ? 'ag-minor' : 'ag-conflict');
+  const sideMap = { code: '更采信代码线', ai: '更采信纯 AI 线', partial: '部分采信·需人工核实', both: '两线一致均可信' };
+  const nextHtml = (r.next_actions || []).length ? `<div class="cross-actions">${r.next_actions.map((x, i) => `<div>建议 ${i + 1}：${esc(x)}</div>`).join('')}</div>` : '';
+  const crossSw = r.sheet_warning || (state.pureAi && state.pureAi.saved && state.pureAi.saved.result && state.pureAi.saved.result.sheet_warning) || null;
+  const crossWarnText = r.multi_sheet_warning || '';
+  const crossWarnHtml = crossSw ? sheetWarnBriefHtml(crossSw, { short: true }) : (crossWarnText ? `<div title="${esc(crossWarnText)}" style="margin-top:8px;padding:7px 10px;border:1px solid #f6c56b;background:#fffbef;color:#9a5b00;border-radius:6px;font-size:12.5px;line-height:1.5">⚠ 已按工作表核对并排除疑似历史/脏数据的其他工作表；请人工确认是否删除或属于本次报销。</div>` : '');
+  return `<div class="cross-card ${agCls}">
+    <div class="cross-head">
+      <div class="cross-title">交叉验证结论 <span class="cross-sub">代码线 + 纯 AI 独立线 → 最终 AI 交叉解读</span></div>
+      <div class="amt-head-right"><span class="amt-badge ${r.recommended_verdict==='match'?'ok':(r.recommended_verdict==='mismatch'?'bad':'warn')}">建议：${r.recommended_verdict==='match'?(r.warning?'通过（带警告）':'通过'):(r.recommended_verdict==='mismatch'?'不通过':'待确认')}</span><button class="link-btn" onclick="runCrossOnly()">重跑交叉</button></div>
+    </div>
+    <div class="cross-main-line">
+      <span class="c-verdict">${esc(r.summary || '')}</span>
+      <span class="c-pill">${esc(agLabel)}</span>
+      <span class="c-kv">采信 <b>${r.trusted_amount ? '¥' + fmtAmt(r.trusted_amount) : '-'}</b></span>
+      <span class="c-kv">差额 <b class="${r.recommended_verdict==='mismatch'?'red':''}">${r.trusted_diff !== '' && r.trusted_diff !== undefined ? '¥' + fmtAmt(Math.abs(Number(r.trusted_diff))) : '-'}</b></span>
+      <span class="c-side">${esc(sideMap[r.trust_side] || '')}</span>
+    </div>
+    ${crossWarnHtml}
+    <details class="cross-more"><summary>查看分歧原因与处理建议</summary>
+      ${r.analysis ? `<div class="cross-analysis">${esc(r.analysis)}</div>` : ''}
+      ${nextHtml}
+      <div class="pa-foot-meta">${esc(c.generated_at || '')}</div>
+    </details>
+  </div>`;
+}
+
+async function runCrossOnly() {
+  // 纯 AI 重跑后会自动触发交叉验证；若想只重跑交叉验证，直接重跑一次（复用视觉缓存，较快）
+  await runPureAi(true);
+}
+
+function renderPureAiBlock(d) {
+  const st = state.pureAi || {};
+  const saved = st.saved;
+  const pending = !!st.pending;
+  const code = st.code || {};
+  const codeRs = (d.results || []).find(r => r.rule_id === 'AMOUNT_MATCH');
+  const codeStatus = code.status || (codeRs ? codeRs.status : '');
+
+  let rightBtn = '';
+  if (pending) rightBtn = '<span class="amt-badge warn">AI 解析中…</span>';
+  else if (saved) rightBtn = '<button class="link-btn" onclick="runPureAi(true)">重新解析</button>';
+  else rightBtn = '<button class="link-btn" style="font-weight:600;font-size:12.5px" onclick="runPureAi(true)">▶ 用 AI 解析</button>';
+
+  const headHtml = `<div class="amt-card-head">
+      <div class="amt-card-title">纯 AI 独立解析 <span class="pa-tag">不看代码结论 · 独立读图算账</span></div>
+      <div class="amt-head-right">${rightBtn}</div>
+    </div>`;
+
+  if (pending) {
+    const stage = (st.job && st.job.stage_label) || 'AI 正在独立解析本单…';
+    return `<div class="amt-card review">${headHtml}
+      <div class="pa-progress-box">
+        <div class="pa-spinner"></div>
+        <div style="min-width:0">
+          <div style="font-weight:600;color:#1f2329;font-size:13.5px">${esc(stage)}</div>
+          <div class="muted small" style="margin-top:6px">${st.job && st.job.total ? `票据识读进度：${st.job.done || 0} / ${st.job.total} 张` : '准备票据材料中'}</div>
+          <div class="muted small" style="margin-top:4px">纯 AI 自行读图、自行去重、自行计算差额；解析结果出来后与左侧代码结果自动对照。</div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  if (state.pureAiError && !saved) {
+    return `<div class="amt-card na">${headHtml}<div class="pa-err-line">${esc(state.pureAiError)}</div><div class="amt-sub-note">请点上方重新发起解析。</div></div>`;
+  }
+
+  if (!saved || !saved.result) {
+    return `<div class="amt-card na">${headHtml}
+      <div class="pa-empty-box">
+        <div class="muted small" style="line-height:1.7">本卡片由大模型完全独立解析：只给 AI 提供表单原文、流程与票据原图，<b>不提供代码规则结论、不提供代码提取字段</b>，由 AI 自行分类、去重并计算合计与差额。</div>
+        <button class="btn btn-primary btn-sm" style="margin-top:12px" onclick="runPureAi(true)">▶ 立即运行纯 AI 整单解析</button>
+      </div>
+    </div>`;
+  }
+
+  const r = saved.result;
+  const pureWarnText = r.multi_sheet_warning || ((r.sheet_warning && r.sheet_warning.message) || '');
+  const hasSheetWarn = !!(r.warning && pureWarnText);
+  let badgeCls = 'gray', badgeText = '待确认', cardLevel = 'na';
+  if (r.verdict === 'match') { badgeCls = 'ok'; badgeText = hasSheetWarn ? '通过（带警告）' : '通过'; cardLevel = 'pass'; }
+  else if (r.verdict === 'mismatch') { badgeCls = 'bad'; badgeText = '不通过'; cardLevel = 'fail'; }
+  else { badgeCls = 'warn'; badgeText = '待确认'; cardLevel = 'review'; }
+
+  const badgeInHead = headHtml.replace('</div>\n    </div>', `<span class="amt-badge ${badgeCls}">${badgeText}</span></div>\n    </div>`).replace(rightBtn, rightBtn);
+
+  let agreeHtml = '';
+  if (codeStatus) {
+    const codeKey = codeStatus === 'PASS' ? 'match' : (codeStatus === 'MISMATCH' ? 'mismatch' : 'review');
+    const sameDir = codeKey === r.verdict;
+    const sameDiff = r.diff !== '' && code.diff !== '' && Math.abs(Number(r.diff) - Number(code.diff)) < 0.01;
+    const codeLabel = codeStatus === 'PASS' ? '通过' : (codeStatus === 'MISMATCH' ? '不通过' : '待确认');
+    if (sameDir && sameDiff) {
+      agreeHtml = '<div class="pa-agree-line agree-ok">✔ 与左侧代码结论一致（定性 & 差额都对得上）</div>';
+    } else if (sameDir) {
+      agreeHtml = `<div class="pa-agree-line agree-warn">◐ 定性一致（都判「${codeLabel}」），但差额不同：代码差 ¥${esc(code.diff || '-')} vs AI 差 ¥${esc(r.diff || '-')}</div>`;
+    } else {
+      agreeHtml = `<div class="pa-agree-line agree-diff">⚠ 结论分歧：代码判「${codeLabel}」，纯 AI 判「${badgeText}」</div>`;
+    }
+  }
+
+  const issuesHtml = (r.issues || []).length
+    ? `<div class="pa-issues">${r.issues.slice(0, 3).map(it => `<div class="pa-issue-item"><b>${esc(String(it.title || '').slice(0, 10))}</b><span>${esc(String(it.detail || '').slice(0, 22))}</span></div>`).join('')}</div>`
+    : '';
+
+  const basisMap = { payment_flow: '核对依据：私账转账流水与清单互证', mixed: '核对依据：发票+流水混合', none: '核对依据：无有效票据/流水' };
+  const basisNote = r.basis_type && r.basis_type !== 'invoice' ? `<div class="pa-basis-note">${esc(basisMap[r.basis_type] || r.basis_type)}${r.payment_flow_total ? `（去重后实际转账流水合计 ¥${fmtAmt(r.payment_flow_total)}${r.list_declared_total ? `，清单自报合计 ¥${fmtAmt(r.list_declared_total)}` : ''}）` : ''}</div>` : '';
+
+  const KIND_MAP2 = { ...KIND_LABEL_MAP, payment_flow: '转账流水', expense_list: '费用清单' };
+  const ledgerHtml = (saved.ledger || []).length ? `<details class="amt-tickets">
+    <summary>AI 票据识读明细（${saved.ledger.length} 项）<span class="amt-tickets-hint">点击展开</span></summary>
+    <div class="amt-tickets-list">${saved.ledger.slice(0, 100).map(it => {
+      const line = `<div class="amt-ticket-row">
+        <span class="amt-ticket-name" title="${esc(it.name)}">${esc(it.name)}</span>
+        <span style="font-size:11px;color:#64748b">${esc(KIND_MAP2[it.doc_kind] || it.doc_kind || '')}${it.payment_payer ? '·' + esc(it.payment_payer) : ''}</span>
+        <b>${it.invoice_total ? '¥' + fmtAmt(it.invoice_total) : (it.extra_tickets && it.extra_tickets.length ? it.extra_tickets.map(x => '¥' + fmtAmt(x)).join('+') : '-')}</b>
+      </div>`;
+      const subs = (it.transactions || []).map(t => `<div class="pa-sub-flow">↳ ${esc(t.date || '')} 付 <b>¥${fmtAmt(t.amount || 0)}</b> 给 ${esc(t.counterparty || '')}${t.note ? '（' + esc(t.note) + '）' : ''} · 单号尾号 ${esc(String(t.trade_no || '').slice(-6))}</div>`).join('');
+      return line + subs;
+    }).join('')}</div>
+  </details>` : '';
+
+  const otherTotalNote = r.receipt_total_raw && r.receipt_total_raw !== r.receipt_total
+    ? `<div class="pa-raw-note">（AI 另计未剔除重复票面的全额为 ¥${fmtAmt(r.receipt_total_raw)}）</div>` : '';
+  const aiOrigTotal = r.ai_original && r.ai_original.receipt_total ? String(r.ai_original.receipt_total) : '';
+  const pureSw = r.sheet_warning || null;
+  const pureWarnHtml = hasSheetWarn
+    ? (pureSw ? sheetWarnBriefHtml(pureSw, { aiOriginal: aiOrigTotal })
+      : `<div title="${esc(pureWarnText)}" style="margin-top:8px;padding:7px 10px;border:1px solid #f6c56b;background:#fffbef;color:#9a5b00;border-radius:6px;font-size:12.5px;line-height:1.5">⚠ 已排除疑似历史/脏数据的其他工作表，请人工确认是否删除或属于本次报销。</div>`)
+    : '';
+
+  return `<div class="amt-card ${cardLevel}">
+    <div class="amt-card-head">
+      <div class="amt-card-title">纯 AI 独立解析 <span class="pa-tag">不看代码结论</span></div>
+      <div class="amt-head-right"><span class="amt-badge ${badgeCls}">${badgeText}</span>${rightBtn}</div>
+    </div>
+    <div class="amt-compare-grid">
+      <div class="amt-kv"><span>申请金额</span><b>¥${fmtAmt(r.form_amount || d.approval.amount || '-')}</b></div>
+      <div class="amt-kv"><span>票据/流水合计</span><b>${r.receipt_total ? '¥' + fmtAmt(r.receipt_total) : '-'}</b></div>
+      <div class="amt-kv diff"><span>差额</span><b class="${r.verdict === 'mismatch' ? 'red' : ''}">${r.diff !== '' && r.diff !== undefined ? '¥' + fmtAmt(Math.abs(Number(r.diff))) : '-'}</b></div>
+    </div>
+    <div class="pa-summary-line">${esc(String(r.summary || '').slice(0, 60))}</div>
+    ${pureWarnHtml}
+    <details class="pa-more-fold"><summary>分析依据与风险点（${(r.issues || []).length} 项）<span class="amt-tickets-hint">展开</span></summary>
+      ${otherTotalNote}${basisNote}${issuesHtml}${ledgerHtml}
+      <div class="pa-foot-meta">模型 ${esc(saved.model || '')} · 耗时 ${((saved.cost_ms || 0) / 1000).toFixed(0)}s</div>
+    </details>
+  </div>`;
 }
 
 function amountInlineTagHtml(d) {
@@ -823,6 +1085,35 @@ function parseNum(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function sheetWarnBriefHtml(sw, opts = {}) {
+  if (!sw || !sw.matched_sheets || !(sw.matched_sheets[0] || {}).name) return '';
+  const matched = sw.matched_sheets[0] || {};
+  const others = sw.other_sheets || [];
+  const briefOthers = others.map(o => {
+    const bits = [];
+    if (o.non_empty_rows) bits.push(`${o.non_empty_rows} 行`);
+    if ((o.explicit_totals || []).length) bits.push(`小计 ¥${fmtAmt(o.explicit_totals[0])}`);
+    if (o.image_count) bits.push(`${o.image_count} 张图`);
+    return `「${esc(o.name)}」${bits.length ? '（' + bits.join('、') + '）' : ''}`;
+  }).join('、');
+  const aiNote = opts.aiOriginal && Math.abs(Number(opts.aiOriginal) - Number(matched.total || 0)) >= 0.01
+    ? `纯 AI 原全表 ¥${fmtAmt(opts.aiOriginal)} 已按工作表拆分排除。` : '';
+  const fullTip = esc(sw.message || '');
+  if (opts.short) {
+    return `<div title="${fullTip}" style="margin-top:8px;padding:7px 10px;border:1px solid #f6c56b;background:#fffbef;color:#9a5b00;border-radius:6px;font-size:12.5px;line-height:1.5;display:flex;gap:7px;align-items:flex-start">
+      <span style="flex:0 0 auto">⚠</span>
+      <div style="min-width:0">另一工作表${briefOthers}疑似历史/模板残留/其他报销单的脏数据，未计入本次核对；请人工确认是否删除或属于本次报销。</div>
+    </div>`;
+  }
+  return `<div title="${fullTip}" style="margin-top:9px;padding:8px 10px;border:1px solid #f6c56b;background:#fffbef;color:#9a5b00;border-radius:6px;font-size:12.5px;line-height:1.55;display:flex;gap:7px;align-items:flex-start">
+    <span style="flex:0 0 auto">⚠</span>
+    <div style="min-width:0">
+      <div>按工作表「${esc(matched.name)}」判定 <b>金额一致</b>（¥${esc(matched.total || '')}）；另一工作表${briefOthers}与申请不符，<b>疑似历史/模板残留/其他报销单的脏数据</b>，未计入本次核对。${aiNote ? `<span class="muted">${esc(aiNote)}</span>` : ''}</div>
+      <div class="muted" style="font-size:12px;margin-top:2px">请人工确认${others.length > 1 ? '这些工作表' : '该工作表'}是否应删除或属于本次报销。</div>
+    </div>
+  </div>`;
+}
+
 function renderAmountAuditBlock(d) {
   const list = (d.results || []).filter(r => r.rule_id === 'AMOUNT_MATCH');
   if (!list.length) {
@@ -835,6 +1126,8 @@ function renderAmountAuditBlock(d) {
   const otherAmt = parseNum(comp.receipt_sum ?? comp.quote_amount ?? comp.payment_amount ?? comp.list_total);
   const otherLabel = comp.receipt_sum !== undefined ? '票据价税合计' : (comp.quote_amount !== undefined ? '报价金额' : (comp.payment_amount !== undefined ? '附件付款金额' : (comp.list_total !== undefined ? '费用清单合计' : '票据合计')));
   const formLabel = comp.budget_amount !== undefined ? '采购预算' : '申请金额';
+  const sheetWarn = comp.sheet_warning && comp.sheet_warning.message ? comp.sheet_warning : null;
+  const sheetWarnHtml = sheetWarnBriefHtml(sheetWarn);
   const diffNum = parseNum(comp.diff);
   const diffAbs = diffNum !== null ? Math.abs(diffNum) : (formAmt !== null && otherAmt !== null ? Math.abs(formAmt - otherAmt) : null);
   const diffDir = (formAmt !== null && otherAmt !== null) ? (formAmt > otherAmt ? '申请金额多报 / 高于票据' : (formAmt < otherAmt ? '申请金额低于票据合计' : '无差额')) : '';
@@ -884,6 +1177,7 @@ function renderAmountAuditBlock(d) {
       <div class="amt-kv"><span>${otherLabel}</span><b>${otherAmt !== null ? '¥' + fmtAmt(otherAmt.toFixed(2)) : '未识别'}</b></div>
       <div class="amt-kv diff"><span>差额</span><b class="${level === 'fail' ? 'red' : ''}">${diffAbs !== null ? '¥' + fmtAmt(diffAbs.toFixed(2)) : '待定'}</b></div>
     </div>
+    ${sheetWarnHtml}
     ${breakdownHtml}
     ${reviewHtml.box}
   </div>`;
@@ -913,8 +1207,14 @@ function renderTechTab(d) {
 function renderFindings(d) {
   const active = d.results.filter(r => ['MISMATCH', 'MISSING', 'REVIEW', 'ERROR'].includes(r.status));
   const others = d.results.filter(r => !['MISMATCH', 'MISSING', 'REVIEW', 'ERROR'].includes(r.status));
+  const invWarns = d.results.filter(r => r.rule_id === 'DUPLICATE_VOUCHER' && r.status === 'REVIEW' && (r.message || '').includes('发票号码'));
+  const invWarnHtml = invWarns.length ? `<div style="border:1px solid #f6c56b;background:#fff8e8;color:#9a5b00;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.6">
+    <b>⚠ 发票号码重复警告（仅警告提示，不阻断流程）</b>
+    <div style="margin-top:4px">${invWarns.map(r => `<div>· ${esc((r.message || '').replace(/^【警告】/, ''))}</div>`).join('')}</div>
+  </div>` : '';
   return `
     <div id="aiPanel">${renderAiPanelHTML(d)}</div>
+    ${invWarnHtml}
     ${active.length ? active.map(renderRuleCard).join('') : '<div class="clean-text">没有待处理的问题</div>'}
     ${others.length ? `<details class="passed-details">
       <summary>已通过 / 不适用（${others.length}）</summary>
@@ -1591,7 +1891,7 @@ async function showRunExecution(runId, silent = false) {
     </div>
     ${r.error_message ? `<div style="margin-top:10px;padding:8px 12px;border-radius:6px;background:#fef2f2;color:var(--danger);font-size:13px">未完成原因：${esc(r.error_message)}</div>` : ''}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-      ${chip('触发方式', r.is_fetch ? '手动点击「开始抓取」' : (r.trigger || '手动'))}
+      ${chip('触发方式', r.trigger === 'scheduled_fetch' ? '定时自动抓取' : (r.trigger === 'scheduled_manual' ? '定时任务「立即执行」' : (r.is_fetch ? '手动点击「开始抓取」' : (r.trigger || '手动'))))}
       ${s.max_cards !== undefined ? chip('单次新采上限', s.max_cards + ' 张') : ''}
       ${s.official_pending_total ? chip('官方待办总数', s.official_pending_total + ' 张') : ''}
       ${s.seen_pending_count !== undefined ? chip('本次检查待办', s.seen_pending_count + ' 张') : ''}
@@ -1668,7 +1968,7 @@ async function openCleanupModal() {
     cleanupState.items = d.approvals || [];
     cleanupState.runs = d.runs || [];
     const ds = d.dir_sizes || {};
-    const dirLabels = { raw: '归档原件', extracted: '解析产物', quarantine: '隔离文件', ai_reviews: 'AI复核缓存', reports: 'Excel报告', screenshots: '截图', mac_bridge: '抓取留档' };
+    const dirLabels = { raw: '归档原件', extracted: '解析产物', quarantine: '隔离文件', ai_reviews: 'AI复核缓存', ai_full_parse: '纯AI/交叉验证', compare_cache: '视觉比对缓存', reports: 'Excel报告', mac_bridge: '抓取留档' };
     document.getElementById('cleanupDiskSummary').innerHTML =
       `本地共 ${cleanupState.items.length} 张审批记录。主要目录占用：` +
       Object.keys(dirLabels).map(k => `${dirLabels[k]} ${fmtSize(ds[k] || 0)}`).join(' · ') +
@@ -1685,14 +1985,349 @@ function closeCleanupModal() {
 }
 
 // ---------------- API 接口设置弹窗 ----------------
+
+// ---------------- 定时自动抓取设置 ----------------
+const WEEKDAY_SHORT = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+let scMode = 'daily';
+let scTimes = ['09:00'];
+let scModalOpen = false;
+
+async function pollSchedulePill() {
+  try {
+    const v = await api('/api/schedule');
+    const pill = document.getElementById('schedulePill');
+    const navBtn = document.getElementById('navScheduleBtn');
+    const cfg = v.config || {};
+    if (pill) {
+      pill.classList.toggle('active', !!cfg.enabled);
+      if (!cfg.enabled) pill.textContent = '定时未开启';
+      else if (v.running_job) pill.textContent = '定时抓取中…';
+      else pill.textContent = '⏱ ' + (v.summary || '已开启');
+    }
+    if (navBtn) {
+      navBtn.classList.toggle('has-dot', !!cfg.enabled);
+      navBtn.textContent = cfg.enabled ? '定时任务 ●' : '定时任务';
+    }
+    // 顺带刷新「消息推送」开启小圆点
+    api('/api/notify').then(nv => {
+      const nb = document.getElementById('navNotifyBtn');
+      if (nb) { nb.classList.toggle('has-dot', !!nv.enabled); nb.textContent = nv.enabled ? '消息推送 ●' : '消息推送'; }
+    }).catch(() => {});
+    // 若服务端正在跑定时抓取而本地没在轮询，同步按钮状态
+    if (v.running_job && !liveFetchTimer) {
+      pollLiveFetch(v.running_job);
+      const btn = document.getElementById('btnFetchLive');
+      if (btn) { btn.disabled = true; btn.textContent = '抓取中…'; }
+    }
+  } catch (e) { /* 服务重启中忽略 */ }
+}
+
+async function openScheduleModal() {
+  document.getElementById('scheduleModal').style.display = 'flex';
+  scModalOpen = true;
+  await loadScheduleView();
+}
+
+function closeScheduleModal() {
+  document.getElementById('scheduleModal').style.display = 'none';
+  scModalOpen = false;
+}
+
+async function loadScheduleView(keepInputs) {
+  try {
+    const v = await api('/api/schedule');
+    const cfg = v.config || {};
+    if (!keepInputs) {
+      document.getElementById('scEnabledInput').checked = !!cfg.enabled;
+      document.getElementById('scMaxCardsInput').value = cfg.max_cards || 10;
+      document.getElementById('scIntervalInput').value = cfg.interval_minutes || 60;
+      scMode = cfg.mode || 'daily';
+      scTimes = Array.isArray(cfg.times) && cfg.times.length ? [...cfg.times] : ['09:00'];
+      document.querySelectorAll('.sc-wd-cb').forEach(cb => {
+        cb.checked = (cfg.weekdays || []).map(Number).includes(Number(cb.value));
+      });
+      renderScheduleModeUI();
+    }
+    renderScheduleSummaryText(v);
+    renderScheduleHistory(v.history || []);
+  } catch (e) {
+    toast('加载定时配置失败：' + e.message, 4200);
+  }
+}
+
+function renderScheduleModeUI() {
+  document.querySelectorAll('.sc-mode-btn').forEach(b => b.classList.toggle('active', b.dataset.scmode === scMode));
+  document.getElementById('scTimesRow').style.display = scMode === 'interval' ? 'none' : '';
+  document.getElementById('scWeekdaysRow').style.display = scMode === 'weekly' ? '' : 'none';
+  document.getElementById('scIntervalRow').style.display = scMode === 'interval' ? '' : 'none';
+  renderTimeChips();
+  previewScheduleSummary();
+}
+
+function renderTimeChips() {
+  const box = document.getElementById('scTimeChips');
+  box.innerHTML = scTimes.map(t => `<span class="sc-time-chip">${esc(t)}<button type="button" title="删除该时间点" onclick="removeScheduleTime('${esc(t)}')">×</button></span>`).join('');
+}
+
+function addScheduleTime() {
+  const v = document.getElementById('scTimeInput').value;
+  if (!/^\d{2}:\d{2}$/.test(v || '')) return toast('请选择有效的执行时间');
+  if (scTimes.includes(v)) return toast('该时间点已添加');
+  scTimes = [...scTimes, v].sort();
+  renderTimeChips();
+  previewScheduleSummary();
+}
+
+function removeScheduleTime(t) {
+  scTimes = scTimes.filter(x => x !== t);
+  renderTimeChips();
+  previewScheduleSummary();
+}
+
+function setScheduleMode(mode) {
+  scMode = mode;
+  renderScheduleModeUI();
+}
+
+function setIntervalQuick(min) {
+  document.getElementById('scIntervalInput').value = min;
+  previewScheduleSummary();
+}
+
+function currentScheduleSummaryLocal() {
+  const enabled = document.getElementById('scEnabledInput').checked;
+  if (!enabled) return { summary: '未开启定时抓取', nextText: '开启后点击「保存并生效」，本地服务会按设定时间自动执行' };
+  let s = '';
+  if (scMode === 'interval') {
+    const m = parseInt(document.getElementById('scIntervalInput').value || '60', 10);
+    s = m % 60 === 0 ? `每隔 ${m / 60} 小时执行一次` : `每隔 ${m} 分钟执行一次`;
+  } else if (scMode === 'weekly') {
+    const wds = [...document.querySelectorAll('.sc-wd-cb:checked')].map(c => WEEKDAY_SHORT[Number(c.value)]);
+    s = wds.length ? `每${wds.join('、')} ${scTimes.join('、') || '（未选时间）'}` : '每周（请先勾选星期）';
+  } else {
+    s = `每天 ${scTimes.length ? scTimes.join('、') : '（未选时间点）'}`;
+  }
+  return { summary: s, nextText: '保存后立即按新计划生效；到点自动抓取新单并执行规则核验与 AI 复核' };
+}
+
+function previewScheduleSummary() {
+  const p = currentScheduleSummaryLocal();
+  document.getElementById('scSummaryText').textContent = p.summary;
+  document.getElementById('scNextRunText').textContent = p.nextText;
+}
+
+function renderScheduleSummaryText(v) {
+  document.getElementById('scSummaryText').textContent = v.summary || '未开启定时抓取';
+  if (v.config && v.config.enabled) {
+    const sec = v.next_run_in_sec;
+    let cd = '';
+    if (sec !== null && sec !== undefined) {
+      if (sec < 3600) cd = `（约 ${Math.max(1, Math.ceil(sec / 60))} 分钟后）`;
+      else if (sec < 86400) cd = `（约 ${(sec / 3600).toFixed(1)} 小时后）`;
+    }
+    document.getElementById('scNextRunText').textContent = v.next_run_at ? `下次预计执行：${v.next_run_at} ${cd}` : '计划已开启（正在计算下次执行时间）';
+  } else {
+    document.getElementById('scNextRunText').textContent = '开启后点击「保存并生效」，本地服务会按设定时间自动执行';
+  }
+}
+
+function renderScheduleHistory(items) {
+  const box = document.getElementById('scHistoryList');
+  if (!items.length) {
+    box.innerHTML = '<div class="small muted" style="padding:6px 0">暂无执行记录</div>';
+    return;
+  }
+  const colorMap = { OK: '#16a34a', ERROR: '#e0342f', SKIPPED: '#d97706', DEFERRED: '#d97706', RUNNING: '#0082ef' };
+  const labelMap = { OK: '成功', ERROR: '失败/异常', SKIPPED: '已跳过', DEFERRED: '已顺延', RUNNING: '执行中' };
+  box.innerHTML = items.slice(0, 10).map(it => `
+    <div class="sc-history-row">
+      <span class="sc-h-time">${esc(it.time || '')}</span>
+      <span class="sc-h-status" style="color:${colorMap[it.status] || '#64748b'}">${labelMap[it.status] || esc(it.status)}</span>
+      <span class="sc-h-msg" title="${esc(it.message || '')}">${esc(it.message || '')}</span>
+    </div>`).join('');
+}
+
+async function saveScheduleSettings(silent) {
+  const enabled = document.getElementById('scEnabledInput').checked;
+  const body = {
+    enabled,
+    mode: scMode,
+    times: scTimes,
+    interval_minutes: parseInt(document.getElementById('scIntervalInput').value || '60', 10),
+    weekdays: [...document.querySelectorAll('.sc-wd-cb:checked')].map(c => Number(c.value)),
+    max_cards: parseInt(document.getElementById('scMaxCardsInput').value || '10', 10),
+  };
+  try {
+    const v = await postJson('/api/schedule', body);
+    renderScheduleSummaryText(v);
+    renderScheduleHistory(v.history || []);
+    pollSchedulePill();
+    if (!silent) toast(enabled ? `定时任务已开启：${v.summary}` : '定时任务已保存（当前为关闭状态）', 4200);
+    return true;
+  } catch (e) {
+    toast('保存定时设置失败：' + e.message, 4800);
+    return false;
+  }
+}
+
+// ---------------- 完成后消息推送设置 ----------------
+async function openNotifyModal() {
+  closeScheduleModal();
+  document.getElementById('notifyModal').style.display = 'flex';
+  document.getElementById('ntTestResult').textContent = '';
+  try {
+    const n = await api('/api/notify');
+    document.getElementById('ntEnabledInput').checked = !!n.enabled;
+    // 未配置过地址时默认停在「方式一（路径A）」，让入口一眼可见
+    const savedCh = (n.webhook_url && n.channel && n.channel !== 'auto') ? n.channel : 'wecom';
+    document.getElementById('ntChannelSelect').value = savedCh;
+    document.getElementById('ntOnScheduledInput').checked = n.on_scheduled !== false;
+    document.getElementById('ntOnManualInput').checked = !!n.on_manual;
+    document.getElementById('ntNotifySkippedInput').checked = n.notify_skipped !== false;
+    document.getElementById('ntOnlyIssuesInput').checked = !!n.only_when_issues;
+    document.getElementById('ntMentionInput').value = n.mention_mobiles || '';
+    const input = document.getElementById('ntWebhookInput');
+    input.value = '';
+    document.getElementById('ntSavedUrlHint').textContent = n.webhook_url
+      ? `当前保存地址：${n.webhook_masked || n.webhook_url}`
+      : '尚未保存 Webhook 地址';
+    renderNotifyPlaceholder();
+  } catch (e) {
+    toast('加载消息推送配置失败：' + e.message, 4200);
+  }
+}
+
+function closeNotifyModal() {
+  document.getElementById('notifyModal').style.display = 'none';
+  pollSchedulePill();
+}
+
+function renderNotifyPlaceholder() {
+  const ch = document.getElementById('ntChannelSelect').value;
+  const examples = {
+    auto: '粘贴企微群机器人 Webhook 链接，或直接只粘贴 key（一串 UUID）',
+    wecom: '粘贴完整 Webhook 链接，或直接只粘贴 key：例如 9a8b7c6d-1234-5678-9012-abcdef123456',
+    pushplus: '粘贴 PushPlus 个人 token（在 pushplus.plus 微信扫码登录后复制），无需建群',
+    wxpusher: '粘贴 WxPusher SPT（形如 SPT_xxxxx），可在 wxpusher.zjiecode.com 微信扫码获取',
+    feishu: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+    dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+    custom: 'https://你的服务地址/api/notify-hook',
+  };
+  const input = document.getElementById('ntWebhookInput');
+  input.placeholder = examples[ch] || examples.auto;
+  const isWxBot = ch === 'wecom' || ch === 'auto';
+  document.getElementById('ntMentionRow').style.display = isWxBot ? '' : 'none';
+  document.getElementById('ntUrlLabel').textContent = ch === 'pushplus' || ch === 'wxpusher' ? 'Token / SPT' : 'Webhook / key';
+
+  const guide = document.getElementById('ntGuideBox');
+  if (ch === 'pushplus') {
+    guide.innerHTML = '<b>推到你个人微信（不用建群、不用管理员权限）</b><br/>1. 微信扫码访问 <b>pushplus.plus</b> 关注「pushplus推送加」公众号并登录<br/>2. 在个人中心复制你的 <b>token</b>（一串 32 位字符）粘贴到下方即可';
+  } else if (ch === 'wxpusher') {
+    guide.innerHTML = '<b>推到你个人微信（WxPusher 极简 SPT 模式）</b><br/>1. 微信扫码打开 <b>wxpusher.zjiecode.com</b> 获取个人极简推送令牌 SPT<br/>2. 将 <b>SPT_</b> 开头的令牌粘贴到下方即可';
+  } else {
+    guide.innerHTML = '<b>方式一（路径A）：推到企业微信群</b> · <span style="color:#188038;font-weight:600">普通员工即可用，无需企业管理员</span><br/><b>改名提示：</b>企微 v4.1.41 起「群机器人」已改名为「<b>消息推送</b>」。<br/><b>最稳操作：</b>① 自己先拉 1 位同事建个内部群，再把同事移出（剩你自己当群主）；② 进这个群点右上角「…」→「<b>消息推送</b>」→「添加」→ 新建；③ 点它进详情复制「<b>Webhook 地址</b>」粘贴到下方。<br/><span style="font-size:11.5px;color:#7a5b1e">若在别人群里找不到该菜单：多为外部群或群主开了「仅群主管理」，自建内部群即可解决。</span>';
+  }
+}
+
+async function testNotifyWebhook() {
+  const btn = document.getElementById('btnTestNotify');
+  const resEl = document.getElementById('ntTestResult');
+  const url = document.getElementById('ntWebhookInput').value.trim();
+  const channel = document.getElementById('ntChannelSelect').value;
+  const mention = document.getElementById('ntMentionInput').value.trim();
+  try {
+    btn.disabled = true;
+    btn.textContent = '发送中…';
+    resEl.style.color = '#475569';
+    resEl.textContent = '正在向机器人发送测试消息…';
+    const r = await postJson('/api/notify/test', { webhook_url: url, channel, mention_mobiles: mention });
+    resEl.style.color = r.ok ? '#16a34a' : '#e0342f';
+    resEl.textContent = (r.ok ? '✔ ' : '✕ ') + (r.message || '');
+  } catch (e) {
+    resEl.style.color = '#e0342f';
+    resEl.textContent = '✕ ' + (e.message || '测试失败');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '发送测试消息';
+  }
+}
+
+async function saveNotifySettings() {
+  const body = {
+    enabled: document.getElementById('ntEnabledInput').checked,
+    channel: document.getElementById('ntChannelSelect').value,
+    on_scheduled: document.getElementById('ntOnScheduledInput').checked,
+    on_manual: document.getElementById('ntOnManualInput').checked,
+    notify_skipped: document.getElementById('ntNotifySkippedInput').checked,
+    only_when_issues: document.getElementById('ntOnlyIssuesInput').checked,
+    mention_mobiles: document.getElementById('ntMentionInput').value.trim(),
+  };
+  const url = document.getElementById('ntWebhookInput').value.trim();
+  if (url) body.webhook_url = url;
+  try {
+    await postJson('/api/notify', body);
+    toast('消息推送设置已保存并生效', 3500);
+    closeNotifyModal();
+  } catch (e) {
+    toast('保存失败：' + e.message, 4500);
+  }
+}
+
+async function runScheduleNow() {
+  const ok = await saveScheduleSettings(true);
+  if (!ok) return;
+  const btn = document.getElementById('btnScheduleRunNow');
+  try {
+    btn.disabled = true;
+    btn.textContent = '正在启动…';
+    const res = await postJson('/api/schedule/run-now', {});
+    await loadScheduleView(true);
+    pollSchedulePill();
+    if (res.started && res.job_id) {
+      toast('已启动一轮抓取，可在工作台查看进度（定时计划保持不变）', 5000);
+      closeScheduleModal();
+      switchPage('workbench');
+      const fbtn = document.getElementById('btnFetchLive');
+      if (fbtn) { fbtn.disabled = true; fbtn.textContent = '抓取中…'; }
+      pollLiveFetch(res.job_id);
+    } else if (res.deferred) {
+      toast(res.message || '当前有任务在跑，已安排稍后自动重试', 5000);
+    } else {
+      toast(res.message || '本次未启动', 5200);
+    }
+  } catch (e) {
+    toast('执行失败：' + e.message, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即执行一次';
+  }
+}
 let aiPresetsCache = [];
 let aiCurrentMaskedKey = '';
+
+function renderTokenUsageBox(tu) {
+  const box = document.getElementById('aiTokenUsageBox');
+  if (!box) return;
+  const fmt = (n) => {
+    const x = Number(n || 0);
+    return x >= 1000000 ? (x / 1000000).toFixed(2) + 'M' : (x >= 1000 ? (x / 1000).toFixed(1) + 'k' : String(x));
+  };
+  const t = tu.today || {}, a = tu.total || {};
+  const srcNames = { vision_compare: '识图', pure_ai_summary: '纯AI汇总', cross_review: '交叉验证', vision_ocr: '视觉OCR', review: 'AI复核', test: '连接测试' };
+  const srcParts = (tu.by_source || []).slice(0, 4).map(([k, v]) => `${srcNames[k] || k} ${fmt(v.total)}`).join(' · ');
+  box.innerHTML = `<div class="ai-token-row">
+    <span>今日消耗：<b>${fmt(t.total)}</b> Token</span>
+    <span style="color:#6b7280;font-size:12px">（入 ${fmt(t.prompt)} / 出 ${fmt(t.completion)}，${t.calls || 0} 次调用）</span>
+    <span style="margin-left:auto">累计：<b>${fmt(a.total)}</b> Token</span>
+  </div>` + (srcParts ? `<div class="ai-token-src">主要来源：${esc(srcParts)}（按平台返回 usage 统计）</div>` : '');
+}
 
 async function openAiSettingsModal() {
   document.getElementById('aiSettingsModal').style.display = 'flex';
   document.getElementById('aiTestResult').textContent = '';
   try {
     const s = await api('/api/ai-settings');
+    renderTokenUsageBox(s.token_usage || {});
     aiPresetsCache = s.presets || [];
     const sel = document.getElementById('aiPresetSelect');
     sel.innerHTML = aiPresetsCache.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
@@ -1701,6 +2336,13 @@ async function openAiSettingsModal() {
     document.getElementById('aiModelInput').value = s.model || '';
     document.getElementById('aiTimeoutInput').value = s.timeout_sec || 90;
     document.getElementById('aiVisionFallbackInput').checked = s.vision_fallback !== false;
+    document.getElementById('aiGpuInput').value = (s.use_gpu === 'auto' || s.use_gpu === undefined) ? 'auto' : String(s.use_gpu);
+    const gs = s.gpu_status || {};
+    const hintEl = document.getElementById('aiGpuHint');
+    if (hintEl) {
+      hintEl.textContent = gs.note || '';
+      hintEl.style.color = gs.installed ? '#16a34a' : '#d97706';
+    }
     aiCurrentMaskedKey = s.has_api_key ? (s.api_key_masked || '已配置密钥') : '';
     document.getElementById('aiApiKeyInput').value = '';
     document.getElementById('aiApiKeyInput').placeholder = s.has_api_key
@@ -1767,6 +2409,7 @@ async function saveAiSettings() {
       model: document.getElementById('aiModelInput').value.trim(),
       timeout_sec: parseInt(document.getElementById('aiTimeoutInput').value || '90', 10),
       vision_fallback: document.getElementById('aiVisionFallbackInput').checked,
+      use_gpu: document.getElementById('aiGpuInput') ? document.getElementById('aiGpuInput').value : 'auto',
     });
     toast(res.message || 'AI 接口设置已保存', 4500);
     closeAiSettingsModal();

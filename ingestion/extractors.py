@@ -433,9 +433,20 @@ def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
                     cached = ws_v.cell(r_idx, c_idx).value
                     if isinstance(cached, (int, float)) and not isinstance(cached, bool):
                         # 只收集所在行或左邻标签带“合计/总计”语义的 SUM 公式，排除中间小计重复加总
-                        row_labels = " ".join(str(c.value or "") for c in ws[r_idx])
+                        # 注意：只统计纯文本标签（排除其他列的中文大写转换公式，如 =SUBSTITUTE(... "零")）
+                        row_labels = "".join(
+                            str(c.value) for c in ws[r_idx]
+                            if c.value is not None and not (isinstance(c.value, str) and c.value.startswith("="))
+                        ).replace(" ", "").replace("　", "")
                         if "合计" in row_labels or "总计" in row_labels:
                             formula_totals.append((coord, float(cached)))
+                elif isinstance(v, str) and v.startswith("=") and re.fullmatch(r"=[0-9\.\+\-\*/\(\)\s]+", v):
+                    # 报销明细常见的逐项加法公式：如 =305+195、=950+1454+215，按算术求值计入金额列明细
+                    try:
+                        calc_v = float(eval(v[1:], {"__builtins__": {}}))
+                        numeric_cols.setdefault(c_idx, []).append((r_idx, calc_v))
+                    except Exception:
+                        pass
             rows.append(["" if v is None else str(v) for v in vals])
 
         if formula_totals:
@@ -457,7 +468,15 @@ def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
                 h = headers.get(c_idx, "")
                 if not any(k in h for k in ("金额", "小计", "价税合计")):
                     continue
-                vals = [v for r_i, v in row_vals if not _row_has_total_label(ws, r_i)]
+                # 排除「日期」表头或日期序列数（如 46364）以及大写金额公式所在行
+                if "日期" in str(h):
+                    continue
+                vals = [
+                    v for r_i, v in row_vals
+                    if not _row_has_total_label(ws, r_i)
+                    and v < 100000
+                    and not any(isinstance(c.value, str) and c.value.startswith("=") and ("SUBSTITUTE" in c.value.upper() or "TEXT(" in c.value.upper()) for c in ws[r_i])
+                ]
                 if len(vals) > len(best_vals):
                     best_vals = vals
                     best_col = h
@@ -481,8 +500,10 @@ def r_idx_count(ws) -> int:
 
 def _row_has_total_label(ws, r_idx: int) -> bool:
     for c in ws[r_idx]:
-        if isinstance(c.value, str) and ("合计" in c.value or "总计" in c.value) and len(c.value.strip()) <= 10:
-            return True
+        if isinstance(c.value, str) and not c.value.startswith("="):
+            t = c.value.replace(" ", "").replace("　", "")
+            if ("合计" in t or "总计" in t) and len(t) <= 12:
+                return True
     return False
 
 
@@ -618,7 +639,10 @@ def parse_file_to_ir(
     has_inv_total = any(c["field_name"] == "invoice_total" for c in candidates)
     looks_invoice_text = "发票" in (path.name or "") or any("发票" in (b.get("text") or "") for b in all_blocks)
     is_form_screenshot = "审批单详情截图" in (path.name or "") or "官方导出" in (path.name or "")
-    if not is_form_screenshot and fmt in ("pdf", "png", "jpg", "tiff") and ((has_inv_no and not has_inv_total) or (not has_inv_no and looks_invoice_text)):
+    # 本地规则线默认只做本地 GPU/CPU OCR（秒级出结论），不阻塞等待远程视觉大模型 API（单张需 10~20 秒）；
+    # 需要视觉大模型精读的字段已由「纯 AI 线」独立看图处理，互不拖慢。
+    allow_local_vision_call = bool(cfg.get("ocr", {}).get("local_vision_fallback", False))
+    if allow_local_vision_call and not is_form_screenshot and fmt in ("pdf", "png", "jpg", "tiff") and ((has_inv_no and not has_inv_total) or (not has_inv_no and looks_invoice_text)):
         v_img: Path | None = None
         if fmt in ("png", "jpg", "tiff"):
             v_img = path

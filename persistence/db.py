@@ -169,6 +169,25 @@ class ExtractedField(Base):
     bbox_json: Mapped[str] = mapped_column(Text, default="")
 
 
+class InvoiceNumber(Base):
+    """发票号码台账：每次从票据中识别出发票号后登记，用于后续报销单查重校验。"""
+    __tablename__ = "invoice_numbers"
+    __table_args__ = (UniqueConstraint("invoice_no", "approval_id", "document_id", name="uq_invoice_no_approval_doc"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    invoice_no: Mapped[str] = mapped_column(String(80), index=True)
+    approval_id: Mapped[str] = mapped_column(String(64), index=True)
+    external_approval_id: Mapped[str] = mapped_column(String(80), default="", index=True)
+    approval_type: Mapped[str] = mapped_column(String(64), default="")
+    applicant: Mapped[str] = mapped_column(String(80), default="")
+    document_id: Mapped[str] = mapped_column(String(64), default="")
+    file_node_id: Mapped[str] = mapped_column(String(64), default="")
+    file_name: Mapped[str] = mapped_column(String(300), default="")
+    amount: Mapped[str] = mapped_column(String(40), default="")
+    invoice_date: Mapped[str] = mapped_column(String(40), default="")
+    first_seen_at: Mapped[str] = mapped_column(String(40), default="")
+    last_seen_at: Mapped[str] = mapped_column(String(40), default="")
+
+
 class AuditResult(Base):
     __tablename__ = "audit_results"
     __table_args__ = (UniqueConstraint("approval_id", "rule_id", "finding_key"),)

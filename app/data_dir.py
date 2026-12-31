@@ -24,8 +24,11 @@ _PATH_COLUMNS = [
 ]
 
 _COPY_SUBDIRS = [
-    "raw", "extracted", "reports", "ai_reviews", "ocr_cache",
-    "quarantine", "imports", "mac_bridge",
+    "raw", "extracted", "reports", "ai_reviews", "ai_full_parse", "compare_cache", "ocr_cache",
+    "quarantine", "imports", "mac_bridge", "diagnostics",
+]
+_COPY_FILES = [
+    "notify_config.json", "notify_status.json", "schedule_config.json", "token_usage.json",
 ]
 
 
@@ -141,6 +144,12 @@ def rebind_data_dir(ctx, new_dir_raw: str, migrate: bool = True) -> dict:
                     dest_p.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(item, dest_p)
                     copied_files += 1
+        # 复制配置与统计小文件（推送/定时任务配置、Token 统计）
+        for fn in _COPY_FILES:
+            sf = cur_root / fn
+            if sf.is_file():
+                shutil.copy2(sf, target / fn)
+                copied_files += 1
 
     # 初始化新目录并建立新的数据库连接
     new_cfg = dict(ctx.cfg)

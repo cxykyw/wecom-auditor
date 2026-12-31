@@ -8,12 +8,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from typing import Any
 
 from sqlalchemy import func, or_, select
 
@@ -50,6 +52,167 @@ from samples.generator import build_sample_catalog
 REVIEW_DECISIONS = {"确认异常", "误报/不适用", "信息不足", "补充说明"}
 WEB_DIR = Path(__file__).resolve().parent / "web"
 _FETCH_CLOSED_JOBS: set[str] = set()
+_NOTIFIED_DONE_JOBS: set[str] = set()
+_NOTIFY_LOCK = threading.Lock()
+DEFAULT_NOTIFY_KEYS = {
+    "enabled", "webhook_url", "channel", "on_scheduled", "on_manual",
+    "only_when_issues", "notify_skipped", "mention_mobiles", "keyword",
+}
+
+
+def _notify_store():
+    from app.notify import NotifyStore
+
+    return NotifyStore(lambda: CTX.dirs["root"])
+
+
+def _build_workbench_url() -> str:
+    host = "127.0.0.1"
+    try:
+        host = CTX.cfg.get("server", {}).get("host", "127.0.0.1") or "127.0.0.1"
+    except Exception:
+        pass
+    return f"http://{host}:8765/"
+
+
+def _collect_run_amount_summary(run_id: str) -> tuple[list[dict], list[dict], int]:
+    """汇总一轮新抓取单据的金额不一致、金额待核对明细。返回 (mismatches, reviews, total_new)。"""
+    mismatches: list[dict] = []
+    reviews: list[dict] = []
+    if not run_id:
+        return mismatches, reviews, 0
+    with CTX.Session() as s:
+        aps = list(s.scalars(select(Approval).where(Approval.run_id == run_id)).all())
+        if not aps:
+            return mismatches, reviews, 0
+        pks = [a.id for a in aps]
+        am_rs = list(s.scalars(select(AuditResult).where(AuditResult.approval_id.in_(pks), AuditResult.rule_id == "AMOUNT_MATCH")).all())
+        am_map = {r.approval_id: r for r in am_rs}
+    for a in aps:
+        r = am_map.get(a.id)
+        if not r:
+            continue
+        comp = json.loads(r.comparison_json or "{}")
+        diff = comp.get("diff") or ""
+        msg = r.message or ""
+        # 差额写得更直白
+        if diff and r.status == "MISMATCH":
+            try:
+                msg = f"少票 ¥{abs(float(diff)):.2f}" if float(diff) > 0 else f"超票据 ¥{abs(float(diff)):.2f}"
+            except Exception:
+                msg = f"差额 ¥{diff}"
+        item = {"applicant": a.applicant or "", "amount": str(a.amount or "-"), "diff": (f"{abs(float(diff)):.2f}" if diff else ""), "msg": msg}
+        if r.status == "MISMATCH" and r.review_decision != "误报/不适用":
+            mismatches.append(item)
+        elif r.status == "REVIEW":
+            reviews.append(item)
+    return mismatches, reviews, len(aps)
+
+
+def _notify_push_result(run_id: str = "", trigger: str = "scheduled", status_kind: str = "done", error_message: str = "", skip_note: str = "") -> dict[str, Any]:
+    """按推送设置组装摘要并发送 Webhook。返回 {sent, skipped_by_rule, message}。"""
+    from app.notify import build_run_summary_message, send_webhook
+
+    cfg = _notify_store().load()
+    if not cfg.get("enabled") or not cfg.get("webhook_url"):
+        return {"sent": False, "skipped_by_rule": True, "message": "消息推送未开启或未配置 Webhook"}
+
+    is_manual = trigger in ("manual_fetch",)
+    if is_manual and not cfg.get("on_manual"):
+        return {"sent": False, "skipped_by_rule": True, "message": "已设置手动抓取不推送"}
+    if not is_manual and not cfg.get("on_scheduled"):
+        return {"sent": False, "skipped_by_rule": True, "message": "已设置定时抓取不推送"}
+    if status_kind == "skipped" and not cfg.get("notify_skipped"):
+        return {"sent": False, "skipped_by_rule": True, "message": "已设置跳过时静默不推送"}
+
+    mismatches, reviews, total_new = _collect_run_amount_summary(run_id) if run_id else ([], [], 0)
+    if status_kind == "done" and cfg.get("only_when_issues") and total_new == 0 and not mismatches and not reviews:
+        return {"sent": False, "skipped_by_rule": True, "message": "已设置「无新单/无异常时静默」，本轮跳过推送"}
+
+    trigger_label = {"manual_fetch": "手动点击「开始抓取」", "scheduled_fetch": "定时自动抓取", "scheduled_manual": "定时任务「立即执行」"}.get(trigger, trigger or "定时自动抓取")
+    from datetime import datetime as _dt
+    info = {
+        "status_kind": status_kind,
+        "new_count": total_new,
+        "amount_mismatches": mismatches,
+        "amount_reviews": reviews,
+        "error_message": error_message,
+        "skip_note": skip_note,
+        "trigger_label": trigger_label,
+        "time": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "workbench_url": _build_workbench_url(),
+    }
+    title, md, plain = build_run_summary_message(info)
+    ok, detail = send_webhook(
+        cfg["webhook_url"], cfg.get("channel", "auto"), title, md, plain, timeout=10,
+        mention_mobiles=cfg.get("mention_mobiles", ""), keyword=cfg.get("keyword", "审批"),
+    )
+    _write_notify_status({"last_ok": ok, "last_detail": detail, "last_time": info["time"], "last_title": title})
+    return {"sent": ok, "message": detail, "title": title}
+
+
+def _write_notify_status(st: dict[str, Any]):
+    try:
+        p = CTX.dirs["root"] / "notify_status.json"
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+
+
+def _read_notify_status() -> dict[str, Any]:
+    try:
+        p = CTX.dirs["root"] / "notify_status.json"
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _maybe_push_completed_fetch_job(st: dict[str, Any]):
+    """一轮抓取子任务结束时的统一推送入口：按 job_id 去重，自动区分定时或手动来源。"""
+    if not st or not (st.get("done") or not st.get("running")):
+        return
+    job_id = str(st.get("job_id") or "")
+    run_id = str(st.get("run_id") or "")
+    if not job_id:
+        return
+    with _NOTIFY_LOCK:
+        if job_id in _NOTIFIED_DONE_JOBS:
+            return
+        _NOTIFIED_DONE_JOBS.add(job_id)
+        # 防止长期运行内存集合无限增长
+        if len(_NOTIFIED_DONE_JOBS) > 500:
+            for old in list(_NOTIFIED_DONE_JOBS)[:200]:
+                _NOTIFIED_DONE_JOBS.discard(old)
+
+    # 查任务 trigger 以判断手动还是定时
+    trigger = ""
+    if run_id:
+        try:
+            with CTX.Session() as s:
+                run_row = s.get(TaskRun, run_id)
+                trigger = run_row.trigger if run_row else ""
+        except Exception:
+            pass
+    if not trigger:
+        trigger = "scheduled_fetch" if _is_scheduler_managed_job(job_id) else "manual_fetch"
+    ok = bool(st.get("ok"))
+    _notify_push_result(
+        run_id=run_id,
+        trigger=trigger,
+        status_kind="done" if ok else "failed",
+        error_message="" if ok else (st.get("message") or "抓取未完成"),
+    )
+
+
+def _is_scheduler_managed_job(job_id: str) -> bool:
+    try:
+        return bool(CTX and CTX.scheduler and getattr(CTX.scheduler, "_last_managed_jobs", None) and job_id in CTX.scheduler._last_managed_jobs)
+    except Exception:
+        return False
 
 
 def _close_fetch_terminal_windows(job_id: str):
@@ -103,14 +266,166 @@ class AppContext:
         self.dirs = ensure_data_dirs(cfg)
         self.db_path = self.dirs["database"] / "auditor.db"
         self.Session = get_session_factory(self.db_path)
+        try:
+            from audit.invoice_registry import sync_all_invoice_numbers
+
+            sync_all_invoice_numbers(self.Session)
+        except Exception:
+            pass
         self.manager = RunnerManager(cfg)
         self.catalog = build_sample_catalog(force=False)
+        self.scheduler = None  # AutoFetchScheduler，在 serve() 中初始化并启动
+        from app.compare import CompareManager
+
+        self.compare = CompareManager(self.Session, self.dirs["root"] / "compare_cache", lambda: CTX.cfg)
+        from audit.ai_full_parse import PureAIParser
+
+        self.pure_ai = PureAIParser(self.Session, self.dirs["root"], self.compare, lambda: CTX.cfg)
+        from app.token_usage import init_token_usage
+        init_token_usage(self.dirs["root"] / "token_usage.json")
 
     def db_path_for_run_import(self, run_id: str) -> Path:
         return self.dirs["imports"] / run_id / "catalog.json"
 
 
 CTX: AppContext | None = None
+
+
+def _read_fetch_job_status_dict(job_id: str = "") -> dict:
+    """直接读取抓取任务状态字典（不依赖 HTTP 请求上下文）。"""
+    root = CTX.dirs["root"] / "mac_bridge" / "fetch_jobs"
+    job_dir = None
+    if job_id:
+        cand = root / job_id
+        if cand.is_dir():
+            job_dir = cand
+    else:
+        dirs = [p for p in root.iterdir() if p.is_dir() and p.name.startswith(("fetch_", "winfetch_"))] if root.is_dir() else []
+        if dirs:
+            dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            job_dir = dirs[0]
+    if job_dir is None or not (job_dir / "status.json").is_file():
+        return {"running": False, "done": True, "ok": False, "message": ""}
+    try:
+        st = json.loads((job_dir / "status.json").read_text(encoding="utf-8"))
+        if st.get("running") and time.time() - float(st.get("updated_at", 0)) > (900 if sys.platform == "win32" else 360):
+            st.update({"running": False, "done": True, "ok": False, "message": "抓取超时未完成"})
+        return st
+    except Exception:
+        return {"running": True, "done": False, "message": "正在读取状态"}
+
+
+def _scheduler_fetch_busy_reason() -> str:
+    if CTX is None:
+        return "本地服务未就绪"
+    if CTX.manager.is_running():
+        return "已有核验批次正在处理中"
+    st = _read_fetch_job_status_dict()
+    if st.get("running"):
+        return "已有一轮抓取正在执行"
+    return ""
+
+
+def _scheduler_wecom_ready() -> tuple[bool, str]:
+    try:
+        if sys.platform == "win32":
+            from adapters.wecom_win import win_bridge
+
+            st = win_bridge.get_status()
+            return bool(st.get("running")), ("已检测到企业微信进程" if st.get("running") else "未检测到 WXWork 进程")
+        if sys.platform == "darwin":
+            from adapters.wecom_mac import mac_bridge
+
+            st = mac_bridge.get_status()
+            return bool(st.get("running")), ("企业微信运行中" if st.get("running") else "企业微信未运行")
+    except Exception as exc:
+        return False, str(exc)
+    return False, "当前平台不支持自动抓取"
+
+
+def _scheduler_trigger_fetch(max_cards: int, trigger: str) -> dict:
+    proxy = Handler.__new__(Handler)
+    if sys.platform == "win32":
+        return proxy._start_win_fetch_job({"max_cards": max_cards}, trigger=trigger)
+    return proxy._start_mac_fetch_job({"max_cards": max_cards}, trigger=trigger)
+
+
+def _scheduler_on_fetch_done(run_id: str):
+    """定时抓取完成后，不依赖浏览器打开，直接在服务端为本次新单据触发 AI 复核。"""
+    if not run_id or CTX is None:
+        return
+    with CTX.Session() as s:
+        ids = list(s.scalars(select(Approval.id).where(Approval.run_id == run_id)).all())
+    for aid in ids:
+        CTX.pure_ai.ensure_auto(aid)
+
+
+def _scheduler_on_outcome(info: dict[str, Any]):
+    """调度器结果回调：正常完成/失败也在这里直接推送（保证浏览器未打开时同样收到通知）。"""
+    kind = info.get("status_kind", "")
+    if kind == "skipped":
+        _notify_push_result(trigger="scheduled_fetch", status_kind="skipped", skip_note=info.get("skip_note") or "")
+    elif kind in ("done", "failed") and (info.get("job_id") or info.get("run_id")):
+        job_id = info.get("job_id") or ""
+        st = {
+            "job_id": job_id,
+            "run_id": info.get("run_id") or "",
+            "done": True,
+            "running": False,
+            "ok": kind == "done",
+            "message": info.get("error_message") or info.get("message") or "",
+        }
+        if not job_id and st["run_id"]:
+            st["job_id"] = f"runjob_{st['run_id']}"
+        _maybe_push_completed_fetch_job(st)
+    elif kind == "failed":
+        _notify_push_result(trigger="scheduled_fetch", status_kind="failed", error_message=info.get("error_message") or "")
+
+
+def _on_any_fetch_done_for_notify(st: dict[str, Any]):
+    _maybe_push_completed_fetch_job(st)
+
+
+def _init_scheduler(cfg: dict) -> "AutoFetchScheduler":
+    from app.scheduler import AutoFetchScheduler, ScheduleStore
+
+    # 启动时把历史已结束的任务标记为已处理，避免服务重启后把很久以前的旧任务再推送一遍
+    try:
+        jobs_root = CTX.dirs["root"] / "mac_bridge" / "fetch_jobs"
+        if jobs_root.is_dir():
+            for d in jobs_root.iterdir():
+                sf = d / "status.json"
+                if d.is_dir() and sf.is_file():
+                    try:
+                        st_old = json.loads(sf.read_text(encoding="utf-8"))
+                        if not st_old.get("running") or time.time() - float(st_old.get("updated_at", 0)) > 3600:
+                            _NOTIFIED_DONE_JOBS.add(d.name)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    store = ScheduleStore(lambda: CTX.dirs["root"])
+    sched = AutoFetchScheduler(
+        store=store,
+        trigger_fetch=_scheduler_trigger_fetch,
+        check_busy=_scheduler_fetch_busy_reason,
+        check_wecom_ready=_scheduler_wecom_ready,
+        on_fetch_done=_scheduler_on_fetch_done,
+        poll_interval_sec=5.0,
+    )
+    sched.status_provider = _read_fetch_job_status_dict
+    sched.on_outcome = _scheduler_on_outcome
+    sched.on_external_job_done = _on_any_fetch_done_for_notify
+    CTX.scheduler = sched
+    sched.start()
+    return sched
+
+
+def _require_scheduler():
+    if CTX is None or CTX.scheduler is None:
+        raise RuntimeError("定时调度服务尚未初始化")
+    return CTX.scheduler
 
 
 def _row_dict(obj) -> dict:
@@ -244,6 +559,8 @@ def _amount_brief(results) -> dict:
         "amount_diff": comp.get("diff", ""),
         "amount_form": comp.get("form_amount") or comp.get("budget_amount") or "",
         "amount_receipt_sum": comp.get("receipt_sum") or comp.get("quote_amount") or comp.get("payment_amount") or comp.get("list_total") or "",
+        "amount_sheet_warning": bool(comp.get("sheet_warning") or comp.get("warning")),
+        "amount_warning_text": (comp.get("sheet_warning") or {}).get("message", "") if isinstance(comp.get("sheet_warning"), dict) else "",
     }
 
 
@@ -485,6 +802,8 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/":
                 self._send_file(WEB_DIR / "index.html", web_asset=True)
+            elif path == "/compare.html":
+                self._send_file(WEB_DIR / "compare.html", web_asset=True)
             elif path.startswith("/static/"):
                 name = path[len("/static/") :]
                 target = (WEB_DIR / name).resolve()
@@ -510,6 +829,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path.startswith("/api/approvals/") and path.endswith("/ai-review"):
                 aid = path[len("/api/approvals/") : -len("/ai-review")].strip("/")
                 self._api_get_ai_review(aid)
+            elif path.startswith("/api/approvals/") and path.endswith("/pure-ai"):
+                aid = path[len("/api/approvals/") : -len("/pure-ai")].strip("/")
+                self._send_json(CTX.pure_ai.get_status(aid))
             elif path.startswith("/api/approvals/"):
                 self._api_approval_detail(path.rsplit("/", 1)[1])
             elif path == "/api/sim/list":
@@ -542,6 +864,36 @@ class Handler(BaseHTTPRequestHandler):
                 from app.ai_settings import get_ai_settings_view
 
                 self._send_json(get_ai_settings_view(CTX.cfg))
+            elif path == "/api/schedule":
+                self._send_json(_require_scheduler().view())
+            elif path == "/api/notify":
+                from app.notify import CHANNEL_NAMES, mask_url
+
+                cfg = _notify_store().load()
+                out = dict(cfg)
+                out["webhook_masked"] = mask_url(cfg.get("webhook_url", ""))
+                out["last_status"] = _read_notify_status()
+                out["channels"] = CHANNEL_NAMES
+                self._send_json(out)
+            elif path == "/api/compare/approvals":
+                self._send_json({"approvals": CTX.compare.list_approvals()})
+            elif path == "/api/compare/samples":
+                self._send_json(CTX.compare.get_samples(q.get("approval_id", "")))
+            elif path == "/api/compare/job":
+                self._send_json(CTX.compare.job_status(q.get("job_id", "")))
+            elif path == "/api/compare/image":
+                p = self._allowed_file(q.get("path", ""))
+                if p and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tiff"):
+                    ctype = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+                    data = p.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self._send_json({"error": "图片不存在或路径不在数据目录内"}, 404)
             elif path == "/api/report":
                 self._api_report(q.get("run_id", ""), download=True)
             elif path == "/api/file":
@@ -589,6 +941,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path.startswith("/api/approvals/") and path.endswith("/ai-review"):
                 aid = path[len("/api/approvals/") : -len("/ai-review")].strip("/")
                 self._api_post_ai_review(aid, body)
+            elif path.startswith("/api/approvals/") and path.endswith("/pure-ai"):
+                aid = path[len("/api/approvals/") : -len("/pure-ai")].strip("/")
+                job_id = CTX.pure_ai.start(aid, force=bool(body.get("force", True)), skip_vision_cache=bool(body.get("skip_vision_cache", False)))
+                self._send_json({"job_id": job_id, "started": True})
             elif path.startswith("/api/results/") and path.endswith("/review"):
                 result_id = path[len("/api/results/") : -len("/review")].strip("/")
                 self._api_review(result_id, body)
@@ -635,6 +991,57 @@ class Handler(BaseHTTPRequestHandler):
                 from app.ai_settings import run_ai_connection_test
 
                 self._send_json(run_ai_connection_test(body or {}))
+            elif path == "/api/schedule":
+                self._send_json(_require_scheduler().update_settings(body or {}))
+            elif path == "/api/schedule/run-now":
+                self._send_json(_require_scheduler().trigger_now())
+            elif path == "/api/notify":
+                from app.notify import normalize_notify_config
+
+                cur = _notify_store().load()
+                merged = dict(cur)
+                for k, v in (body or {}).items():
+                    if k in DEFAULT_NOTIFY_KEYS:
+                        merged[k] = v
+                # 前端留空 webhook_url 表示保留原地址；若显式传 clear_url 则清空
+                if body.get("webhook_url") == "" and not body.get("clear_url"):
+                    merged["webhook_url"] = cur.get("webhook_url", "")
+                clean = normalize_notify_config(merged)
+                _notify_store().save(clean)
+                self._send_json({"ok": True, "enabled": clean["enabled"]})
+            elif path == "/api/notify/test":
+                from app.notify import build_run_summary_message, send_webhook
+
+                cur = _notify_store().load()
+                url = str(body.get("webhook_url") or "").strip() or cur.get("webhook_url", "")
+                channel = str(body.get("channel") or cur.get("channel") or "auto")
+                if not url:
+                    raise ValueError("请先填写群机器人的 Webhook 地址再测试推送")
+                from datetime import datetime as _dt
+                title, md, plain = build_run_summary_message({
+                    "status_kind": "done",
+                    "new_count": 2,
+                    "amount_mismatches": [{"applicant": "示例员工", "amount": "6157.99", "diff": "16.59"}],
+                    "amount_reviews": [],
+                    "trigger_label": "测试消息（这是一条预览，非真实新单）",
+                    "time": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "workbench_url": _build_workbench_url(),
+                })
+                m_mob = str(body.get("mention_mobiles") or cur.get("mention_mobiles") or "")
+                ok, detail = send_webhook(
+                    url, channel, "【测试】" + title, md, plain, timeout=12,
+                    mention_mobiles=m_mob, keyword=cur.get("keyword", "审批"),
+                )
+                self._send_json({"ok": ok, "message": detail})
+            elif path == "/api/compare/run":
+                aid = str(body.get("approval_id") or "")
+                keys = body.get("keys") or []
+                force = bool(body.get("force", False))
+                job_id = CTX.compare.start_job(aid, list(keys), force=force)
+                self._send_json({"job_id": job_id, "started": True})
+            elif path == "/api/compare/ground-truth":
+                gt = CTX.compare.save_ground_truth(str(body.get("key") or ""), body.get("values") or {})
+                self._send_json({"ok": True, "saved": gt.get(str(body.get("key") or ""))})
             else:
                 self._send_json({"error": "接口不存在"}, 404)
         except Exception as exc:
@@ -682,7 +1089,7 @@ class Handler(BaseHTTPRequestHandler):
             out = []
             for r in runs:
                 summary = json.loads(r.summary_json or "{}")
-                is_fetch = summary.get("execution_kind") == "fetch" or r.trigger == "manual_fetch"
+                is_fetch = summary.get("execution_kind") == "fetch" or r.trigger in ("manual_fetch", "scheduled_fetch", "scheduled_manual")
                 out.append(
                     {
                         "run_id": r.run_id,
@@ -709,7 +1116,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "执行记录不存在"}, 404)
                 return
             summary = json.loads(run.summary_json or "{}")
-            is_fetch = summary.get("execution_kind") == "fetch" or run.trigger == "manual_fetch"
+            is_fetch = summary.get("execution_kind") == "fetch" or run.trigger in ("manual_fetch", "scheduled_fetch", "scheduled_manual")
             from sqlalchemy import literal_column
 
             events = list(s.scalars(select(SystemEvent).where(SystemEvent.run_id == run_id).order_by(literal_column("rowid"))).all())
@@ -831,6 +1238,11 @@ class Handler(BaseHTTPRequestHandler):
                 mm = sum(1 for r in rs if r.status in {"MISMATCH", "MISSING"} and r.review_decision != "误报/不适用")
                 rv = sum(1 for r in rs if r.status in {"REVIEW", "ERROR"} and r.review_decision != "误报/不适用")
                 sec = sum(1 for r in rs if r.rule_id == "FILE_SECURITY" and r.status in {"REVIEW", "MISMATCH"} and r.review_decision != "误报/不适用")
+                inv_warns = [
+                    r for r in rs
+                    if r.rule_id == "DUPLICATE_VOUCHER" and r.status == "REVIEW" and "发票号码" in (r.message or "")
+                    and r.review_decision != "误报/不适用"
+                ]
                 if filt == "exception" and mm == 0:
                     continue
                 if filt == "review" and not (rv > 0 or a.pipeline_status == "MANUAL_REVIEW"):
@@ -839,6 +1251,50 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if filt == "security" and sec == 0:
                     continue
+                ab = _amount_brief(rs)
+                amount_status = ab.get("amount_status")
+                if a.pipeline_status in ("PENDING", "DOWNLOADING", "DOWNLOAD_VERIFIED", "EXTRACTION_RUNNING", "DETAIL_CAPTURED") and amount_status not in ("PASS", "MISMATCH"):
+                    code, label, reason = "gray", "解析中", "附件 OCR 解析中，解析完立即出金额结论"
+                elif mm > 0 or a.pipeline_status in ("FAILED", "BLOCKED"):
+                    code, label = "red", "存在差异"
+                    bits = []
+                    if amount_status == "MISMATCH":
+                        d = ab.get("amount_diff") or ""
+                        bits.append(f"金额差异（差额 ¥{d}）" if d else "金额不一致")
+                    elif mm > 0:
+                        bits.append(f"{mm} 项异常/缺失")
+                    if inv_warns:
+                        bits.append("有发票号码重复警告")
+                    if ab.get("amount_sheet_warning"):
+                        bits.append("有多工作表脏数据警告")
+                    if rv:
+                        bits.append(f"{rv} 项待复核")
+                    reason = "；".join(bits) or "存在异常/差异"
+                elif (
+                    rv > 0 or inv_warns or ab.get("amount_sheet_warning")
+                    or a.pipeline_status == "MANUAL_REVIEW"
+                    or amount_status in ("REVIEW", "ERROR", "", "PENDING")
+                    or sec > 0
+                ):
+                    code, label = "yellow", "可能有异常"
+                    bits = []
+                    if amount_status in ("REVIEW", "ERROR"):
+                        bits.append("金额待核对")
+                    if inv_warns:
+                        bits.append("发票号码重复警告")
+                    if ab.get("amount_sheet_warning"):
+                        bits.append("多工作表疑似历史/脏数据（金额按匹配表一致，请人工确认）")
+                    if rv:
+                        bits.append(f"{rv} 项待复核")
+                    if not bits:
+                        bits.append("有待确认项")
+                    reason = "；".join(bits)
+                elif amount_status == "PASS":
+                    code, label, reason = "green", "金额一致", "金额核对一致，无待处理异常"
+                elif a.pipeline_status in ("PENDING", "DOWNLOADING", "DOWNLOAD_VERIFIED", "EXTRACTION_RUNNING", "DETAIL_CAPTURED"):
+                    code, label, reason = "gray", "解析中", f"附件 OCR 解析中（{a.pipeline_status}）"
+                else:
+                    code, label, reason = "yellow", "待确认", "金额不适用或待核验"
                 out.append(
                     {
                         "id": a.id,
@@ -853,7 +1309,10 @@ class Handler(BaseHTTPRequestHandler):
                         "exception_count": mm,
                         "review_count": rv,
                         "security_count": sec,
-                        **_amount_brief(rs),
+                        "invoice_warning": bool(inv_warns),
+                        "invoice_warning_text": (inv_warns[0].message if inv_warns else ""),
+                        "list_status": {"code": code, "label": label, "reason": reason},
+                        **ab,
                         "attachment_count": sum(1 for x in atts if x.approval_id == a.id),
                     }
                 )
@@ -871,22 +1330,25 @@ class Handler(BaseHTTPRequestHandler):
                 return tuple(int(x) for x in m3.groups()) if m3 else (0, 0, 0, 0, 0)
 
             out.sort(key=_ts_key, reverse=True)
-            from audit import ai_auto
-
-            ai_auto.ensure_for_ids([x["id"] for x in out])
+            # 触发「纯 AI 独立线」后台自动解析（不读代码结论；与代码核验并行互不干扰）
+            # 不在 1 秒轮询接口里无条件重扫已完成的；仅对内存中尚未排队的触发入队检查（内部有指纹去重，极轻量）
+            try:
+                for x in out[:8]:
+                    CTX.pure_ai.ensure_auto(x["id"])
+            except Exception:
+                pass
             self._send_json({"run_id": run_id, "approvals": out})
 
     def _collect_approval_detail(self, approval_id: str) -> dict | None:
         return collect_approval_detail(CTX, approval_id)
 
     def _api_approval_detail(self, approval_id: str):
-        from audit import ai_auto
-
         detail = self._collect_approval_detail(approval_id)
         if not detail:
             self._send_json({"error": "审批不存在"}, 404)
             return
-        ai_auto.ensure_for_detail(detail)
+        # 代码线由本地规则独立完成；打开详情时同时确保纯AI独立线自动解析，并在两边就绪后做交叉验证
+        CTX.pure_ai.ensure_auto(approval_id)
         self._send_json(detail)
 
     def _ai_review_file(self, approval_id: str) -> Path:
@@ -1026,6 +1488,9 @@ class Handler(BaseHTTPRequestHandler):
         if sys.platform == "win32":
             self._api_win_fetch_start(body)
             return
+        self._send_json(self._start_mac_fetch_job(body, trigger="manual_fetch"))
+
+    def _start_mac_fetch_job(self, body: dict, trigger: str = "manual_fetch") -> dict:
         if sys.platform != "darwin":
             raise ValueError("当前系统不支持自动抓取；请使用本地材料导入。")
         import threading
@@ -1042,19 +1507,35 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     st = json.loads((latest_dir / "status.json").read_text(encoding="utf-8"))
                     if st.get("running") and time.time() - float(st.get("updated_at", 0)) < 360:
-                        self._send_json({"job_id": st.get("job_id") or latest_dir.name, "status": "RUNNING"})
-                        return
+                        return {"job_id": st.get("job_id") or latest_dir.name, "run_id": st.get("run_id", ""), "status": "RUNNING", "already_running": True}
                 except Exception:
                     pass
 
             max_cards = max(1, min(int(body.get("max_cards", 15) or 15), 30))
             job_id = "fetch_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
+            run_id = "run_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
             job_dir = self._fetch_jobs_root() / job_id
             job_dir.mkdir(parents=True, exist_ok=True)
+            trigger_label = "定时自动抓取" if trigger in ("scheduled_fetch", "scheduled_manual") else "手动点击「开始抓取」"
+            with CTX.Session() as s:
+                s.add(TaskRun(
+                    run_id=run_id, started_at=utc_now(), trigger=trigger, status="RUNNING",
+                    source_adapter="wecom_mac_live",
+                    summary_json=json.dumps({
+                        "execution_kind": "fetch", "job_id": job_id, "max_cards": max_cards,
+                        "outcome": "running", "result_note": "", "new_collected": 0,
+                    }, ensure_ascii=False),
+                ))
+                s.add(SystemEvent(
+                    event_id="ev_" + uuid.uuid4().hex[:16], run_id=run_id, level="INFO",
+                    event_type="FETCH_CLICK", message=f"{trigger_label}（任务编号 {job_id}）",
+                    created_at=utc_now(),
+                ))
+                s.commit()
             (job_dir / "status.json").write_text(json.dumps({
                 "job_id": job_id, "running": True, "done": False, "ok": False,
                 "stage": "LAUNCH", "message": "正在后台启动采集（无需操作，请勿遮挡企业微信窗口）…",
-                "processed": 0, "total": 0, "count": 0, "run_id": "", "updated_at": time.time(),
+                "processed": 0, "total": 0, "count": 0, "run_id": run_id, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
 
             # 顺便清理历史已完成但仍挂着的 fetch_ 窗口
@@ -1082,9 +1563,10 @@ class Handler(BaseHTTPRequestHandler):
             cmd_path.write_text(script, encoding="utf-8")
             cmd_path.chmod(0o755)
             subprocess.Popen(["open", "-g", "-a", "Terminal", str(cmd_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self._send_json({"job_id": job_id, "status": "STARTED"})
+            return {"job_id": job_id, "run_id": run_id, "status": "STARTED"}
 
-    def _api_win_fetch_start(self, body: dict):
+    def _start_win_fetch_job(self, body: dict, trigger: str = "manual_fetch") -> dict:
+        """启动一次 Windows 只读抓取（供 HTTP 接口与定时调度器共同调用，返回 job_id/run_id 状态）。"""
         lock = getattr(type(self), "_win_fetch_lock", None)
         if lock is None:
             import threading
@@ -1099,8 +1581,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     st = json.loads((latest_dir / "status.json").read_text(encoding="utf-8"))
                     if st.get("running") and time.time() - float(st.get("updated_at", 0)) < 360:
-                        self._send_json({"job_id": st.get("job_id") or latest_dir.name, "status": "RUNNING"})
-                        return
+                        return {"job_id": st.get("job_id") or latest_dir.name, "run_id": st.get("run_id", ""), "status": "RUNNING", "already_running": True}
                 except Exception:
                     pass
 
@@ -1109,10 +1590,11 @@ class Handler(BaseHTTPRequestHandler):
             run_id = "run_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
             job_dir = self._fetch_jobs_root() / job_id
             job_dir.mkdir(parents=True, exist_ok=True)
+            trigger_label = "定时自动抓取" if trigger == "scheduled_fetch" else ("定时任务「立即执行」" if trigger == "scheduled_manual" else "手动点击「开始抓取」")
             # 点击抓取即预建一条执行记录，保证「无新单 / 中途失败 / 采到新单」都能在运行记录里查到本次完整过程
             with CTX.Session() as s:
                 s.add(TaskRun(
-                    run_id=run_id, started_at=utc_now(), trigger="manual_fetch", status="RUNNING",
+                    run_id=run_id, started_at=utc_now(), trigger=trigger, status="RUNNING",
                     source_adapter="wecom_win_live",
                     summary_json=json.dumps({
                         "execution_kind": "fetch", "job_id": job_id, "max_cards": max_cards,
@@ -1121,7 +1603,7 @@ class Handler(BaseHTTPRequestHandler):
                 ))
                 s.add(SystemEvent(
                     event_id="ev_" + uuid.uuid4().hex[:16], run_id=run_id, level="INFO",
-                    event_type="FETCH_CLICK", message=f"点击「开始抓取」（任务编号 {job_id}，单次新采上限 {max_cards} 张）",
+                    event_type="FETCH_CLICK", message=f"{trigger_label}（任务编号 {job_id}，单次新采上限 {max_cards} 张）",
                     created_at=utc_now(),
                 ))
                 s.commit()
@@ -1138,7 +1620,7 @@ class Handler(BaseHTTPRequestHandler):
                     [
                         sys.executable, "-X", "utf8", "-m", "adapters.wecom_win.live_collector",
                         "--job-dir", str(job_dir), "--job-id", job_id, "--max-cards", str(max_cards),
-                        "--run-id", run_id,
+                        "--run-id", run_id, "--trigger", trigger,
                     ],
                     cwd=str(PROJECT_ROOT),
                     env=env,
@@ -1148,7 +1630,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
             finally:
                 log_fp.close()
-            self._send_json({"job_id": job_id, "run_id": run_id, "status": "STARTED"})
+            return {"job_id": job_id, "run_id": run_id, "status": "STARTED"}
+
+    def _api_win_fetch_start(self, body: dict):
+        self._send_json(self._start_win_fetch_job(body, trigger="manual_fetch"))
 
     def _api_mac_fetch_status(self, job_id: str):
         job_dir = None
@@ -1183,14 +1668,12 @@ class Handler(BaseHTTPRequestHandler):
         if st.get("done") or not st.get("running"):
             _close_fetch_terminal_windows(st.get("job_id") or job_dir.name)
         if st.get("done") and st.get("ok") and st.get("run_id"):
-            from audit import ai_auto
-
             with CTX.Session() as s:
                 ids = list(s.scalars(select(Approval.id).where(Approval.run_id == st["run_id"])).all())
             for aid in ids:
-                d = self._collect_approval_detail(aid)
-                if d:
-                    ai_auto.ensure_for_detail(d)
+                CTX.pure_ai.ensure_auto(aid)
+        if st.get("done") or not st.get("running"):
+            _maybe_push_completed_fetch_job(st)
         self._send_json(st)
 
     def _api_import_local(self, body: dict):
@@ -1342,16 +1825,30 @@ def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8765, open_browser: bo
     def _warmup_ai():
         try:
             with CTX.Session() as s:
-                latest = s.scalar(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(1))
-                if latest:
-                    ids = list(s.scalars(select(Approval.id).where(Approval.run_id == latest.run_id).limit(30)).all())
-                    ai_auto.ensure_for_ids(ids)
+                latest = s.scalar(select(Approval).order_by(Approval.external_approval_id.desc()).limit(1))
+            # 预热最新批次单据的「纯 AI 独立线 + 交叉验证线」（已跑过且指纹未变会自动跳过）
+            with CTX.Session() as s:
+                recent = list(s.scalars(select(Approval.id).where(Approval.pipeline_status.in_(("AUDIT_DONE", "MANUAL_REVIEW"))).limit(30)).all())
+            for aid in recent_ids_merge(latest, recent):
+                CTX.pure_ai.ensure_auto(aid)
         except Exception as exc:
-            print(f"[AI 预热跳过] {exc}")
+            print(f"[纯AI 预热跳过] {exc}")
+
+    def recent_ids_merge(one_row, ids):
+        out = list(ids)
+        if one_row:
+            out.insert(0, one_row.id)
+        seen, res = set(), []
+        for x in out:
+            if x and x not in seen:
+                seen.add(x)
+                res.append(x)
+        return res[:25]
 
     import threading
 
     threading.Timer(1.5, _warmup_ai).start()
+    _init_scheduler(cfg)
     httpd = ThreadingHTTPServer((host, port), Handler)
     url = f"http://{host}:{port}/"
     print(f"\n企业微信审批核验平台 · {platform_name()} MVP 已启动：{url}")

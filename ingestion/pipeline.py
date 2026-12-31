@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import uuid
 from pathlib import Path
 
 from sqlalchemy import delete, select
 
+from audit.invoice_registry import sync_invoice_registry_for_approval
 from core.config import ensure_data_dirs
 from ingestion.archive import ZipSecurityError, expand_rar_safely, expand_zip_safely
 from ingestion.extractors import parse_file_to_ir
@@ -42,9 +44,11 @@ class IngestionPipeline:
             ).all()
             approval_pk = approval_id
             budget = {"paths": [], "bytes": 0}
+            # 第 1 步：先把各根附件（容器、PDF、Excel、图片）展开成节点树（解析 Word/Excel 本身极快，仅拆包和读文字）
+            pending_roots = []
             for att in atts:
                 if progress_cb:
-                    progress_cb(f"正在解析附件：{att.source_name}", approval_pk)
+                    progress_cb(f"正在准备附件：{att.source_name}", approval_pk)
                 existing = s.scalars(
                     select(FileNode).where(
                         FileNode.approval_id == approval_pk,
@@ -53,7 +57,6 @@ class IngestionPipeline:
                     )
                 ).all()
                 if existing and all(n.extract_status in TERMINAL_NODE_STATUS for n in existing):
-                    # 已完成解析的附件不重复 OCR；仅检查是否有未完成的子节点。
                     all_nodes = s.scalars(
                         select(FileNode).where(FileNode.approval_id == approval_pk, FileNode.root_attachment_id == att.id)
                     ).all()
@@ -63,24 +66,88 @@ class IngestionPipeline:
                 self._clear_attachment_tree(s, approval_pk, att.id)
                 s.commit()
                 root = FileNode(
-                    id="fn_" + uuid.uuid4().hex[:16],
-                    parent_id="",
-                    root_attachment_id=att.id,
-                    approval_id=approval_pk,
-                    relative_path=att.source_name,
-                    format=att.detected_type,
-                    depth=0,
-                    size=att.size,
-                    sha256=att.sha256,
-                    storage_path=att.storage_path,
-                    extract_status="PENDING",
+                    id="fn_" + uuid.uuid4().hex[:16], parent_id="", root_attachment_id=att.id,
+                    approval_id=approval_pk, relative_path=att.source_name, format=att.detected_type,
+                    depth=0, size=att.size, sha256=att.sha256, storage_path=att.storage_path, extract_status="PENDING",
                 )
                 s.add(root)
                 s.commit()
                 stats["roots_processed"] += 1
+                pending_roots.append(root)
+            for root in pending_roots:
                 self._process_node(s, root, budget, stats)
+
+            # 第 2 步：内嵌/解压图片节点多轮处理 —— 每一轮先用多进程并行预热 OCR 结果缓存，再逐节点落库（直接读缓存）
+            for _round in range(10):
+                with self.Session() as s2:
+                    pending_imgs = list(s2.scalars(
+                        select(FileNode).where(FileNode.approval_id == approval_pk, FileNode.extract_status == "PENDING")
+                    ).all())
+                if not pending_imgs:
+                    break
+                img_targets = [n for n in pending_imgs if n.format in ("png", "jpg", "jpeg", "tiff") and n.storage_path and Path(n.storage_path).is_file()]
+                self._parallel_prewarm_ocr(img_targets, progress_cb, approval_pk)
+                # 用原会话处理节点，让它们直接命中预热缓存
+                for n0 in pending_imgs:
+                    n_cur = s.get(FileNode, n0.id)
+                    if n_cur and n_cur.extract_status not in TERMINAL_NODE_STATUS:
+                        self._process_node(s, n_cur, budget, stats)
             self._harmonize_buyer_titles(s, approval_id)
             return stats
+
+    def _parallel_prewarm_ocr(self, img_nodes: list, progress_cb=None, approval_id: str = ""):
+        """对一批待 OCR 的图片节点做哈希去重后并行识别（多进程，每进程限制线程数；命中已有结果缓存的直接跳过）。"""
+        if not img_nodes:
+            return
+        import hashlib, threading
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        ocr = self.ocr
+        result_cache_dir = Path(getattr(ocr, "result_cache_dir", Path(self.dirs["root"]) / "ocr_result_cache"))
+        use_gpu = bool(ocr.use_gpu) if hasattr(ocr, "use_gpu") else False
+        cpu_cnt = os.cpu_count() or 4
+        # 多线程并行 + 每线程独立 OCR 实例（限制单实例 intra_op_num_threads，ONNX 底层释放 GIL 实现真多核并行）
+        thr = int((self.cfg.get("ocr", {}).get("intra_threads") or 0) or 0) or 2
+        workers = max(1, min(4 if not use_gpu else 2, max(1, cpu_cnt // max(1, thr))))
+
+        uniq = {}
+        for n in img_nodes:
+            p = Path(n.storage_path)
+            raw = p.read_bytes()
+            ck = hashlib.sha256(raw + b"|raw" + f"|gpu={int(use_gpu)}".encode("utf-8")).hexdigest()[:32]
+            if (result_cache_dir / f"{ck}.json").is_file():
+                continue
+            uniq[ck] = str(p.resolve())
+
+        if not uniq:
+            return
+
+        # 线程局部独立 OCR 引擎实例，避免多线程并发调用同一个 RapidOCR 实例的内部状态冲突
+        local = threading.local()
+
+        def _worker(img_path: str):
+            if not hasattr(local, "engine"):
+                local.engine = ocr.__class__(
+                    {**self.cfg, "ocr": {**(self.cfg.get("ocr") or {}), "intra_threads": thr, "use_gpu": use_gpu, "vision_fallback": False}}
+                )
+            local.engine.recognize(img_path)
+
+        tasks = list(uniq.values())
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_worker, pth): pth for pth in tasks}
+            for fut in as_completed(futs):
+                done_cnt += 1
+                if progress_cb:
+                    progress_cb(f"并行 OCR 识别图片中（{done_cnt}/{len(tasks)}）…", approval_id)
+                try:
+                    fut.result(timeout=120)
+                except Exception:
+                    p_failed = futs[fut]
+                    try:
+                        self.ocr.recognize(p_failed)
+                    except Exception:
+                        pass
 
     def _harmonize_buyer_titles(self, s, approval_id: str):
         """同批报销购买方一致：用文本层票据的干净购买方校准 OCR 票据的错字（如同音字或形近字被误识别）。"""
@@ -146,6 +213,8 @@ class IngestionPipeline:
         if doc_ids:
             s.execute(delete(ExtractedDocument).where(ExtractedDocument.id.in_(doc_ids)))
         s.execute(delete(FileNode).where(FileNode.id.in_(node_ids)))
+        s.flush()
+        sync_invoice_registry_for_approval(s, approval_id)
 
     def _process_node(self, s, node: FileNode, budget: dict, stats: dict):
         stats["nodes"] += 1
@@ -276,7 +345,13 @@ class IngestionPipeline:
                 )
             )
         s.commit()
+        try:
+            sync_invoice_registry_for_approval(s, node.approval_id, commit=True)
+        except Exception:
+            # 发票台账登记失败不影响附件解析主流程，后续核验规则会再次同步兜底。
+            s.rollback()
 
+        children: list[FileNode] = []
         for img in embedded:
             p = Path(img)
             child = FileNode(
@@ -293,5 +368,18 @@ class IngestionPipeline:
                 extract_status="PENDING",
             )
             s.add(child)
-            s.commit()
-            self._process_node(s, child, budget, stats)
+            children.append(child)
+        s.commit()
+        # 先对全部内嵌图片做多进程并行预热 OCR 缓存（写哈希缓存文件），再逐节点处理（直接读缓存秒回）
+        if children:
+            img_children = [c for c in children if c.format in ("png", "jpg", "jpeg", "tiff")]
+            try:
+                self._parallel_prewarm_ocr(img_children, None, node.approval_id)
+            except Exception:
+                pass
+        for child in children:
+            cur = s.get(FileNode, child.id)
+            if cur and cur.extract_status not in TERMINAL_NODE_STATUS:
+                self._process_node(s, cur, budget, stats)
+
+

@@ -30,6 +30,7 @@ ingestion:
 ocr:
   provider: rapid_ocr
   backend: rapid
+  use_gpu: auto
   vision_fallback: true
   pdftoppm_bin: pdftoppm
   low_confidence_threshold: 0.72

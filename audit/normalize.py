@@ -112,6 +112,22 @@ def extract_candidates_from_blocks(
             title = m.group(1)
             add("buyer_title", title, title, conf, block, loc)
 
+    # 纸质火车票（旧版蓝色报销凭证，无 20 位发票号）：识别「￥xxx.x元 二等座/一等座/硬座」，
+    # 若同一文本里出现多张票（拼贴图），按日期/车次逐张计数，避免整图只算一张。
+    full_joined = " ".join(re.sub(r"\s+", "", b.get("text", "")) for b in blocks if b.get("text"))
+    if "发票号码" not in full_joined and re.search(r"[¥￥]\d+(?:\.\d{1,2})?元?(?:二等座|一等座|硬座|软座|无座)", full_joined):
+        tickets = re.findall(r"([0-9A-Z]{5,10})(?=[^\s]{0,25}?(?:站|广州|上海|北京|香港|深圳))", full_joined)
+        prices = re.findall(r"[¥￥]\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*元?(?:二等座|一等座|硬座|软座|无座)", full_joined)
+        dates = re.findall(r"(\d{4}年\d{1,2}月\d{1,2}日)", full_joined)
+        if prices:
+            b0 = blocks[0] if blocks else {"text": full_joined[:200]}
+            for i, p_str in enumerate(prices):
+                val = parse_money(p_str)
+                if val and val > 0:
+                    # 用序号+日期+车次+金额作为唯一标识，避免同图多票被 doc 去重合并
+                    tag = f"{dates[i] if i < len(dates) else i+1}#{i+1}:{fmt_money(val)}"
+                    add("paper_ticket_total", fmt_money(val), tag, conf, b0, (b0.get("locator") or locator_prefix) + f"·纸质火车票#{i+1}")
+
     return found
 
 
@@ -203,21 +219,25 @@ def supplement_invoice_candidates(
     if not present("buyer_title"):
         buyer = ""
         buyer_block = None
+        # 定额出租车票/车费发票（通常 8 位发票号、无购买方栏）：票面顶部公司名是销售方（出租车公司），
+        # 不能当作购买方名称；此时购买方确实为空，交给规则层按“出租车票不要求抬头”处理。
+        is_taxi_ticket = (inv_no_m is None) and bool(re.search(r"(出租汽车|TAXI|车费发票)", joined))
         for b, c in clean:
             m = re.search(r"名称[:：](" + CJK_COMPANY + r")", c)
             if m:
                 cand_name = m.group(1)
-                if cand_name.count("(") == cand_name.count(")") and cand_name.count("（") == cand_name.count("）"):
+                pn = cand_name.replace("（", "(").replace("）", ")")
+                if pn.count("(") == pn.count(")"):
                     buyer, buyer_block = cand_name, b
                     break
-        if not buyer:
+        if not buyer and not is_taxi_ticket:
             for b, c in clean:
                 m = re.search(CJK_COMPANY, c)
                 if m:
                     cand_name = m.group(0)
+                    pn = cand_name.replace("（", "(").replace("）", ")")
                     if (
-                        cand_name.count("(") == cand_name.count(")")
-                        and cand_name.count("（") == cand_name.count("）")
+                        pn.count("(") == pn.count(")")
                         and len(re.sub(r"[()（）]", "", cand_name)) >= 6
                     ):
                         buyer, buyer_block = cand_name, b
@@ -233,6 +253,17 @@ def supplement_invoice_candidates(
             if val is not None and val > 0:
                 b = block_for(m_x.group(1)) or clean[0][0]
                 add("invoice_total", m_x.group(1), fmt_money(val), b, conf=float(b.get("confidence", 1.0)))
+
+    # 价税合计交叉校验：OCR 偶发把「￥10.00」小数点识别丢变成「￥0.00」（如通行费壹拾元），
+    # 若识别出的 invoice_total 为 0.00 且上方「合计 ￥xx.xx」有非零金额，则以合计金额修正。
+    cur_tot_f = next((f for f in (existing + out) if f.get("field_name") == "invoice_total"), None)
+    if cur_tot_f is not None and (parse_money(cur_tot_f.get("normalized_value")) or Decimal("0")) == 0:
+        m_sum = re.search(r"(?<![价税])(?:合\s*)?计\s*[¥￥]([0-9]{1,7}\.[0-9]{1,2})", joined)
+        if m_sum:
+            sum_val = parse_money(m_sum.group(1))
+            if sum_val and sum_val > 0:
+                cur_tot_f["normalized_value"] = fmt_money(sum_val)
+                cur_tot_f["excerpt"] += "（小写OCR误读为0，按上方合计修正）"
 
     has_invoice_no = present("invoice_no") or bool(inv_no_m)
     if not present("invoice_total") and has_invoice_no:

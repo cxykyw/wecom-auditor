@@ -264,7 +264,13 @@ def _default_transport(url: str, body_bytes: bytes, headers: dict[str, str], tim
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            raw_txt = resp.read().decode("utf-8", errors="replace")
+            try:
+                from app.token_usage import record_usage_from_resp
+                record_usage_from_resp(json.loads(raw_txt), "review", len(body_bytes) // 3, 200)
+            except Exception:
+                pass
+            return raw_txt
     except urllib.error.HTTPError as exc:
         detail = ""
         try:

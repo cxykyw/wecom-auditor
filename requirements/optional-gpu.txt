@@ -1,0 +1,13 @@
+# 可选：显卡 GPU 加速依赖（Windows 推荐 DirectML 方案，无需安装 CUDA 环境）
+# 无显卡电脑请勿安装本文件，保持默认 onnxruntime（CPU）即可。
+#
+# Windows 推荐（本机已实测可用，直接调用显卡，无需 CUDA/cuDNN）：
+#   pip uninstall -y onnxruntime onnxruntime-gpu
+#   pip install onnxruntime-directml
+#
+# 若你想用 CUDA 版（需额外安装 CUDA 12.x + cuDNN 9.x 环境，较繁琐）：
+#   pip uninstall -y onnxruntime onnxruntime-directml
+#   pip install onnxruntime-gpu==1.19.2
+#
+# 装好后重启本地服务，到网页「API 设置 → 本地 OCR 加速」勾选「启用 GPU 加速识别」即可。
+# 若 GPU 库不可用或初始化失败，程序会自动回退 CPU 运行，不会中断业务。

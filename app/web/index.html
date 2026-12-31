@@ -15,6 +15,9 @@
     <nav class="nav-tabs">
       <button class="nav-tab active" data-page="workbench" onclick="switchPage('workbench')">工作台</button>
       <button class="nav-tab" data-page="runs" onclick="switchPage('runs')">运行记录</button>
+      <button class="nav-tab" data-page="compare" onclick="switchPage('compare')">识别比对</button>
+      <button class="nav-tab" id="navScheduleBtn" onclick="openScheduleModal()">定时任务</button>
+      <button class="nav-tab" id="navNotifyBtn" onclick="openNotifyModal()">消息推送</button>
       <button class="nav-tab" data-page="aiSettings" onclick="openAiSettingsModal()">API 设置</button>
       <button class="nav-tab" data-page="cleanup" onclick="openCleanupModal()">数据清理</button>
     </nav>
@@ -36,6 +39,7 @@
       <div class="wb-min-bar">
         <select id="runSelect" class="wb-run-select" onchange="onRunSelectChange()"></select>
         <div class="wb-bar-actions">
+          <button id="schedulePill" class="schedule-pill" onclick="openScheduleModal()" title="点击查看或修改定时抓取计划">定时未开启</button>
           <span id="fetchStatus" class="wb-fetch-status"></span>
           <button id="btnFetchLive" class="wb-fetch-btn" onclick="startLiveFetch()">开始抓取</button>
           <button id="btnReport" class="wb-export-btn" onclick="downloadReport()">导出 Excel</button>
@@ -255,6 +259,15 @@
         </details>
       </div>
     </section>
+
+    <!-- 识别比对页签：代码识别 vs AI 视觉识别（内嵌比对试验台，首次打开时按需加载） -->
+    <section id="page-compare" class="page">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding:0 2px">
+        <div class="small muted" style="color:#64748b">对比本地 OCR 与 AI 视觉大模型对票据原图的识别结果；AI 结果独立缓存，不影响正式审批数据。</div>
+        <button class="btn btn-outline btn-sm" onclick="openCompareInNewTab()" style="font-size:12px">在新窗口打开 ↗</button>
+      </div>
+      <iframe id="compareFrame" title="代码识别与 AI 识别比对台" style="width:100%;height:calc(100vh - 135px);min-height:720px;border:1px solid #e8ebef;border-radius:10px;background:#f5f7fa" data-src="/compare.html"></iframe>
+    </section>
   </main>
 
   <!-- 数据清理弹窗 -->
@@ -349,6 +362,7 @@
         <button class="modal-close" onclick="closeAiSettingsModal()">✕</button>
       </div>
       <div class="modal-body">
+        <div id="aiTokenUsageBox" class="ai-token-box"></div>
         <div class="callout callout-warn" style="margin-bottom:14px">
           兼容所有支持 <b>OpenAI 标准 /chat/completions</b> 接口的平台（Kimi、DeepSeek、智谱、通义千问、硅基流动、OpenAI、Ollama 等）。<br/>
           同一个模型同时用于：<b>AI 辅助复核（文字分析）</b> 与 <b>票据视觉 OCR 兜底（图片识别）</b>。若选择的模型不支持读图（如 DeepSeek 文本模型），建议关闭下方「票据图片视觉兜底」。
@@ -388,6 +402,20 @@
             <input id="aiTimeoutInput" type="number" min="10" max="600" class="input" style="width:120px" value="90" />
           </div>
 
+          <div style="display:flex;align-items:flex-start;gap:10px">
+            <label style="font-size:13px;font-weight:600;min-width:96px;padding-top:3px">本地 OCR 加速</label>
+            <div style="flex:1">
+              <div style="display:flex;align-items:center;gap:8px">
+                <select id="aiGpuInput" style="padding:4px 8px;border:1px solid #d6dce5;border-radius:5px;font-size:12.5px">
+                  <option value="auto">自动检测（有显卡默认用显卡，无显卡走 CPU）</option>
+                  <option value="true">强制使用显卡加速</option>
+                  <option value="false">强制仅使用 CPU</option>
+                </select>
+              </div>
+              <div id="aiGpuHint" class="small muted" style="margin-top:4px;line-height:1.5"></div>
+            </div>
+          </div>
+
           <div style="display:flex;align-items:center;gap:10px">
             <label style="font-size:13px;font-weight:600;min-width:96px">票据视觉识别</label>
             <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
@@ -403,6 +431,202 @@
           <div style="display:flex;gap:10px">
             <button class="btn btn-outline" onclick="closeAiSettingsModal()">取消</button>
             <button class="btn btn-primary" id="btnSaveAiSettings" onclick="saveAiSettings()">保存并生效</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 定时自动抓取设置弹窗 -->
+  <div id="scheduleModal" class="modal-mask" style="display:none" onclick="if(event.target===this)closeScheduleModal()">
+    <div class="modal modal-lg" style="max-width:680px">
+      <div class="modal-head">
+        <h3>定时自动抓取设置</h3>
+        <button class="modal-close" onclick="closeScheduleModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="sc-top-bar">
+          <div>
+            <div class="sc-summary" id="scSummaryText">未开启定时抓取</div>
+            <div class="sc-next" id="scNextRunText">开启后，本地服务会按设定时间自动抓取新审批并完成核验</div>
+          </div>
+          <label class="sc-switch-label">
+            <input type="checkbox" id="scEnabledInput" onchange="previewScheduleSummary()" /> 开启定时任务
+          </label>
+        </div>
+
+        <div class="sc-form-grid">
+          <div class="sc-row">
+            <label class="sc-lbl">执行方式</label>
+            <div class="sc-mode-tabs">
+              <button type="button" class="sc-mode-btn active" data-scmode="daily" onclick="setScheduleMode('daily')">每天固定时间</button>
+              <button type="button" class="sc-mode-btn" data-scmode="interval" onclick="setScheduleMode('interval')">每隔一段时间</button>
+              <button type="button" class="sc-mode-btn" data-scmode="weekly" onclick="setScheduleMode('weekly')">每周指定星期</button>
+            </div>
+          </div>
+
+          <div class="sc-row" id="scTimesRow">
+            <label class="sc-lbl">执行时间点</label>
+            <div class="sc-time-editor">
+              <div id="scTimeChips" class="sc-time-chips"></div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="time" id="scTimeInput" class="input" value="09:00" style="width:130px" />
+                <button type="button" class="btn btn-sm btn-outline" onclick="addScheduleTime()">+ 添加时间点</button>
+                <span class="small muted">可添加多个，如 09:00、14:00、18:00</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sc-row" id="scIntervalRow" style="display:none">
+            <label class="sc-lbl">间隔周期</label>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="small">每隔</span>
+              <input type="number" id="scIntervalInput" class="input" min="10" max="1440" value="60" style="width:100px" onchange="previewScheduleSummary()" />
+              <span class="small">分钟执行一次</span>
+              <button type="button" class="link-btn" onclick="setIntervalQuick(30)">30分钟</button>
+              <button type="button" class="link-btn" onclick="setIntervalQuick(60)">1小时</button>
+              <button type="button" class="link-btn" onclick="setIntervalQuick(120)">2小时</button>
+              <button type="button" class="link-btn" onclick="setIntervalQuick(240)">4小时</button>
+            </div>
+          </div>
+
+          <div class="sc-row" id="scWeekdaysRow" style="display:none">
+            <label class="sc-lbl">星期范围</label>
+            <div class="sc-weekday-chips">
+              <label><input type="checkbox" value="0" class="sc-wd-cb" /> 周一</label>
+              <label><input type="checkbox" value="1" class="sc-wd-cb" /> 周二</label>
+              <label><input type="checkbox" value="2" class="sc-wd-cb" /> 周三</label>
+              <label><input type="checkbox" value="3" class="sc-wd-cb" /> 周四</label>
+              <label><input type="checkbox" value="4" class="sc-wd-cb" /> 周五</label>
+              <label><input type="checkbox" value="5" class="sc-wd-cb" /> 周六</label>
+              <label><input type="checkbox" value="6" class="sc-wd-cb" /> 周日</label>
+            </div>
+          </div>
+
+          <div class="sc-row">
+            <label class="sc-lbl">单次抓取上限</label>
+            <div style="display:flex;align-items:center;gap:8px">
+              <input type="number" id="scMaxCardsInput" class="input" min="1" max="20" value="10" style="width:90px" />
+              <span class="small muted">张新审批单（只抓增量未采过的新单，已抓过的自动跳过）</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-warn" style="margin:14px 0 10px;font-size:12.5px;line-height:1.65">
+          <b>运行前提：</b>定时任务由本机后台服务执行，<b>即使不打开浏览器网页也会按时执行</b>；但需要<b>本地服务保持运行</b>、<b>企业微信电脑版已登录</b>。若到点时企业微信未运行，本次会跳过并记入下方记录；若正有抓取任务在跑，会自动顺延 2 分钟重试一次。
+        </div>
+
+        <div class="sc-history-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <b style="font-size:13px;color:#334155">最近定时执行记录</b>
+            <button type="button" class="link-btn" onclick="loadScheduleView(true)">刷新</button>
+          </div>
+          <div id="scHistoryList" class="sc-history-list"><div class="small muted">暂无执行记录</div></div>
+        </div>
+        <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:#64748b">
+          <span>想让抓完的结果主动发到手机/群聊？</span>
+          <button type="button" class="link-btn" onclick="openNotifyModal()" style="font-size:12.5px">配置完成后消息推送 →</button>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
+          <button type="button" class="btn btn-outline" id="btnScheduleRunNow" onclick="runScheduleNow()" title="按当前保存的参数立即抓取一次（不影响定时计划）">立即执行一次</button>
+          <div style="display:flex;gap:10px">
+            <button type="button" class="btn btn-outline" onclick="closeScheduleModal()">关闭</button>
+            <button type="button" class="btn btn-primary" id="btnSaveSchedule" onclick="saveScheduleSettings()">保存并生效</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 完成后消息推送设置弹窗 -->
+  <div id="notifyModal" class="modal-mask" style="display:none" onclick="if(event.target===this)closeNotifyModal()">
+    <div class="modal modal-lg" style="max-width:680px">
+      <div class="modal-head">
+        <h3>完成后消息推送</h3>
+        <button class="modal-close" onclick="closeNotifyModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="callout callout-warn" id="ntGuideBox" style="margin-bottom:14px;font-size:12.5px;line-height:1.75">
+          <b>方式一：推到企业微信群（原「群机器人」，现名「消息推送」）</b> · <span style="color:#188038;font-weight:600">普通员工即可用，无需企业管理员</span><br/>
+          <b>为什么你可能没找到？</b>企微从 <b>v4.1.41</b> 版本起把群里的「群机器人」改名叫「<b>消息推送</b>」了，菜单里不再叫机器人。<br/>
+          <b>最稳的普通用户操作步骤：</b><br/>
+          ① <b>先自己建个内部小群</b>：企微消息页右上角「+」→「发起群聊」→ 随便勾选 1 位内部同事建群（建好后在群成员列表里把这位同事「移出群聊」，就只剩你自己、且你是群主，以后任何权限都拦不住你）。<br/>
+          ② 进入这个群 → 右上角「<b>…</b>」（或电脑端群信息面板往下滑）→ 找到「<b>消息推送</b>」→「<b>添加</b>」→「新建消息推送」。<br/>
+          ③ 点刚建好的消息推送 →「<b>Webhook 地址</b>」→ 复制粘贴到下方（只复制 key 那串字母数字也行）。
+          <div style="font-size:11.5px;color:#7a5b1e;margin-top:4px">若在别人群里找不到「消息推送」：说明那不是内部群（含外部微信联系人），或群主开了「仅群主管理」。自建内部群即可解决。安全设置若选了自定义关键词，填「审批」即可。</div>
+        </div>
+
+        <div class="sc-form-grid">
+          <div class="sc-row">
+            <label class="sc-lbl">开启推送</label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13.5px;cursor:pointer;padding-top:5px">
+              <input type="checkbox" id="ntEnabledInput" /> 启用完成消息推送
+            </label>
+          </div>
+
+          <div class="sc-row">
+            <label class="sc-lbl">推送方式</label>
+            <select id="ntChannelSelect" class="input" style="flex:1" onchange="renderNotifyPlaceholder()">
+              <option value="wecom">方式一（路径A）：企业微信群「消息推送」（原群机器人 · 官方免费）</option>
+              <option value="pushplus">推给我个人微信 · PushPlus（扫码关注公众号即可，免建群）</option>
+              <option value="wxpusher">推给我个人微信 · WxPusher SPT（极简令牌）</option>
+              <option value="auto">按地址自动识别平台</option>
+              <option value="feishu">飞书群机器人</option>
+              <option value="dingtalk">钉钉群机器人</option>
+              <option value="custom">自定义 Webhook（POST JSON）</option>
+            </select>
+          </div>
+
+          <div class="sc-row">
+            <label class="sc-lbl" id="ntUrlLabel">Webhook / key</label>
+            <div style="flex:1">
+              <textarea id="ntWebhookInput" class="input" rows="2" style="width:100%;box-sizing:border-box;font-size:12.5px" placeholder=""></textarea>
+              <div class="small muted" id="ntSavedUrlHint" style="margin-top:3px"></div>
+            </div>
+          </div>
+
+          <div class="sc-row" id="ntMentionRow">
+            <label class="sc-lbl">异常时 @ 手机号</label>
+            <div style="flex:1">
+              <input type="text" id="ntMentionInput" class="input" style="width:100%;box-sizing:border-box" placeholder="可选，填你的手机号（如 13800000000）；出现金额不一致或抓取失败时 @ 你，多个用逗号分隔" />
+              <div class="small muted" style="margin-top:3px">可选留空。开启后改用文本消息附带手机号提醒（部分新版企微对「消息推送」的 @ 强提醒做了限制，不填不影响正常接收文字消息）。</div>
+            </div>
+          </div>
+
+          <div class="sc-row">
+            <label class="sc-lbl">推送时机</label>
+            <div style="display:grid;gap:8px;padding-top:3px;font-size:13px;color:#374151">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ntOnScheduledInput" checked /> 定时自动抓取完成后推送</label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ntOnManualInput" /> 手动点「开始抓取」完成后也推送</label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ntNotifySkippedInput" checked /> 定时任务被跳过（如企业微信未登录）时提醒</label>
+            </div>
+          </div>
+
+          <div class="sc-row">
+            <label class="sc-lbl">静默规则</label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;cursor:pointer;padding-top:3px">
+              <input type="checkbox" id="ntOnlyIssuesInput" /> 仅在有新单据或金额异常时推送（无新单的轮次不发消息，避免打扰）
+            </label>
+          </div>
+        </div>
+
+        <div class="nt-preview-box">
+          <div style="font-size:12px;font-weight:600;color:#475569;margin-bottom:5px">推送内容预览（以企微为例）</div>
+          <pre id="ntPreviewText">审批抓取完成：发现 1 单金额不一致！
+新采集：2 张 ｜ 金额不一致：1 单
+需优先关注（金额不一致）：
+• 张三（¥6,157.99）：差 ¥16.59
+[点击查看工作台]</pre>
+        </div>
+
+        <div id="ntTestResult" class="small" style="min-height:20px;margin-top:8px;color:#475569"></div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
+          <button type="button" class="btn btn-outline" id="btnTestNotify" onclick="testNotifyWebhook()">发送测试消息</button>
+          <div style="display:flex;gap:10px">
+            <button type="button" class="btn btn-outline" onclick="closeNotifyModal()">关闭</button>
+            <button type="button" class="btn btn-primary" onclick="saveNotifySettings()">保存并生效</button>
           </div>
         </div>
       </div>

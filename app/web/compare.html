@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>识别准确率比对台 · 代码识别 vs AI 视觉识别</title>
+<style>
+  :root { --blue:#0070d8; --ink:#1f2329; --muted:#6b7280; --border:#e8ebef; --ok:#16a34a; --bad:#e0342f; --warn:#d97706; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f5f7fa; color: var(--ink); font-size: 13px; }
+  header { background: #fff; border-bottom: 1px solid var(--border); padding: 12px 22px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; position: sticky; top: 0; z-index: 20; }
+  .brand { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .tag-test { font-size: 11.5px; font-weight: 500; background: #fff4e5; color: #c26a00; padding: 2px 8px; border-radius: 10px; }
+  .btn { border: 1px solid #d6dce5; background: #fff; color: #374151; padding: 6px 13px; border-radius: 6px; cursor: pointer; font-size: 12.5px; transition: .15s; }
+  .btn:hover:not(:disabled) { border-color: #9ec9ff; color: var(--blue); background: #f5faff; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 500; }
+  .btn.primary:hover:not(:disabled) { background: #0060bd; color: #fff; }
+  .btn.sm { padding: 3px 9px; font-size: 11.5px; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  select, input { font: inherit; border: 1px solid #d6dce5; border-radius: 6px; padding: 6px 10px; background: #fff; }
+  .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  main { max-width: 1560px; margin: 0 auto; padding: 16px 20px 40px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .kpi { background: #fff; border: 1px solid var(--border); border-radius: 9px; padding: 12px 15px; }
+  .kpi .lbl { font-size: 12px; color: var(--muted); }
+  .kpi .val { font-size: 24px; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { font-size: 11.5px; color: #8f959e; margin-top: 3px; }
+  .panel { background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .fp { border: 1px solid transparent; background: #f2f4f7; color: #4b5563; padding: 4px 11px; border-radius: 14px; cursor: pointer; font-size: 12px; }
+  .fp.active { background: #e8f3ff; color: var(--blue); border-color: #b9dcff; font-weight: 600; }
+  .legend { font-size: 11.5px; color: #86909c; margin-left: auto; }
+  .progress-wrap { margin-top: 10px; display: flex; align-items: center; gap: 12px; font-size: 12.5px; color: var(--blue); }
+  .bar { flex: 1; max-width: 420px; height: 7px; background: #e8f0fb; border-radius: 4px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--blue); transition: width .25s; }
+  .row-card { display: grid; grid-template-columns: 185px 1fr 1fr 270px; gap: 12px; background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 10px; align-items: start; }
+  .row-card.diff-red { border-left: 4px solid var(--bad); }
+  .row-card.diff-green { border-left: 4px solid #34c759; }
+  .row-card.diff-blue { border-left: 4px solid #3b82f6; }
+  .col-title { font-size: 11.5px; font-weight: 600; color: #86909c; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+  .thumb-box { position: relative; cursor: zoom-in; background: #f8fafc; border: 1px solid #edf0f4; border-radius: 6px; height: 175px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .thumb-box img { max-width: 100%; max-height: 173px; object-fit: contain; }
+  .fname { font-size: 11.5px; color: #4b5563; margin-top: 5px; word-break: break-all; line-height: 1.35; }
+  .parent { font-size: 11px; color: #9aa1ac; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .field-line { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; line-height: 1.45; }
+  .fl-k { width: 56px; flex-shrink: 0; color: #8f959e; font-size: 12px; }
+  .fl-v { flex: 1; color: #1f2329; font-size: 12.5px; word-break: break-all; }
+  .fl-v.money { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .fl-v.hl-bad { color: var(--bad); background: #fff0f0; border-radius: 4px; padding: 0 5px; }
+  .fl-v.hl-ok { color: #15803d; }
+  .pill { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 4px; background: #f1f5f9; color: #475569; }
+  .pill.inv { background: #ecfdf3; color: #15803d; }
+  .pill.itin { background: #fff7ed; color: #c2410c; }
+  .verdict-tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 5px; margin-bottom: 8px; }
+  .vt-ok { background: #eafbe8; color: #16a34a; }
+  .vt-bad { background: #feeceb; color: #e0342f; }
+  .vt-ai { background: #e8f2ff; color: #0070d8; }
+  .vt-gray { background: #f3f4f6; color: #6b7280; }
+  .diff-notes { font-size: 11.5px; color: #5b6472; line-height: 1.55; margin-bottom: 8px; }
+  .judge-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; padding-top: 8px; border-top: 1px dashed #eef1f5; }
+  .jbtn { font-size: 11px; padding: 2px 7px; border-radius: 4px; border: 1px solid #e5e7eb; background: #fff; cursor: pointer; color: #4b5563; }
+  .jbtn.sel-code { background: #fff0f0; border-color: #f5a3a0; color: #d93025; font-weight: 600; }
+  .jbtn.sel-ai { background: #e8f7ee; border-color: #86efac; color: #16a34a; font-weight: 600; }
+  .jbtn.sel-both { background: #eef2ff; border-color: #c7d2fe; color: #4f46e5; font-weight: 600; }
+  .ocr-fold { margin-top: 5px; font-size: 11px; color: #8f959e; }
+  .ocr-fold summary { cursor: pointer; }
+  .ocr-fold pre { white-space: pre-wrap; background: #f8fafc; padding: 6px; border-radius: 5px; font-size: 11px; color: #4b5563; margin: 4px 0 0; max-height: 130px; overflow: auto; font-family: inherit; }
+  .empty-state { text-align: center; padding: 60px 20px; color: #8f959e; background: #fff; border-radius: 10px; border: 1px solid var(--border); }
+  .modal-mask { position: fixed; inset: 0; background: rgba(15,23,42,.72); display: none; align-items: center; justify-content: center; z-index: 100; cursor: zoom-out; }
+  .modal-mask img { max-width: 94vw; max-height: 94vh; background: #fff; border-radius: 6px; box-shadow: 0 10px 40px rgba(0,0,0,.35); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">识别准确率比对台 <span class="tag-test">独立试验页 · 不影响正式核验数据</span></div>
+  <div class="toolbar">
+    <a href="/" style="color:var(--blue);text-decoration:none;font-size:12.5px;margin-right:6px">← 返回工作台</a>
+    <label class="muted" style="color:#6b7280">选择审批单：</label>
+    <select id="approvalSelect" style="min-width:340px" onchange="onSelectApproval()"></select>
+    <button class="btn" onclick="runSamples('disputed', false)">AI 识别有争议票据</button>
+    <button class="btn primary" id="btnRunAll" onclick="runSamples('all', false)">AI 识别全部（跳过已识别）</button>
+    <button class="btn" onclick="runSamples('selected', true)" title="对勾选的票据强制重新调用 AI">重跑勾选</button>
+  </div>
+</header>
+
+<main>
+  <div id="approvalBanner" class="panel" style="font-size:12.5px;color:#475569"></div>
+  <div class="kpi-grid" id="kpiGrid"></div>
+
+  <div class="panel">
+    <div class="filters">
+      <button class="fp active" data-f="all" onclick="setFilter('all', this)">全部样本</button>
+      <button class="fp" data-f="diff" onclick="setFilter('diff', this)">只看结果有差异</button>
+      <button class="fp" data-f="disputed" onclick="setFilter('disputed', this)">本地疑似漏识/存疑</button>
+      <button class="fp" data-f="corrected" onclick="setFilter('corrected', this)">AI 补出/纠正了本地错误</button>
+      <button class="fp" data-f="unrun" onclick="setFilter('unrun', this)">尚未跑 AI</button>
+      <span class="legend">提示：点左侧原图可放大核对 · 用「人工裁决」一键判定谁对谁错，可得到真实准确率</span>
+    </div>
+    <div style="margin-top:8px;display:flex;align-items:center;gap:8px;font-size:12.5px">
+      <label style="cursor:pointer"><input type="radio" name="codeSrc" checked onchange="state.useRaw=true;renderAll()" /> 对比「本地 OCR 裸识别结果」（未经任何人工/规则纠错，最真实反映代码初识别能力）</label>
+      <label style="cursor:pointer;margin-left:12px"><input type="radio" name="codeSrc" onchange="state.useRaw=false;renderAll()" /> 对比「数据库当前代码结果」</label>
+    </div>
+    <div id="progressArea"></div>
+  </div>
+
+  <div style="display:flex;gap:14px;align-items:center;font-size:12px;color:#64748b;margin:2px 4px 8px">
+    <label style="cursor:pointer"><input type="checkbox" id="chkAll" onchange="toggleSelectAll(this.checked)" /> 全选当前显示</label>
+    <span id="shownCount"></span>
+  </div>
+  <div id="rowsContainer"></div>
+</main>
+
+<div id="imgModal" class="modal-mask" onclick="this.style.display='none'"><img id="imgModalSrc" src="" alt="原图放大预览" /></div>
+
+<script>
+// 作为工作台内嵌页签运行时：隐藏独立页自身的顶部导航栏，去掉重复外层留白，融入工作台视觉
+if (window.self !== window.top) {
+  const st = document.createElement('style');
+  st.textContent = 'body>header{display:none!important} body>main{margin:0 auto;max-width:100%;padding:6px 4px 24px} #imgModal{position:fixed}';
+  document.head.appendChild(st);
+}
+const KIND_LABEL = { invoice:'发票', paper_ticket:'纸质票/车票', itinerary:'行程单(非发票)', receipt:'收据/付款单', payment_code:'收款码', other:'非票据/其他' };
+const state = { approvalId: '', data: null, filter: 'all', checked: new Set(), pollTimer: null, activeJob: null, useRaw: true };
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || ('请求失败 ' + r.status));
+  return d;
+}
+function postJson(path, body) {
+  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+}
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const kindPill = (k) => `<span class="pill ${k==='invoice'?'inv':(k==='itinerary'?'itin':'')}">${esc(KIND_LABEL[k] || k || '-')}</span>`;
+
+async function init() {
+  if (location.hash === '#diff') state.filter = 'diff';
+  if (location.hash === '#diff') document.querySelectorAll('.fp').forEach(b => b.classList.toggle('active', b.dataset.f === 'diff'));
+  const list = await api('/api/compare/approvals');
+  const sel = document.getElementById('approvalSelect');
+  const candidates = list.approvals || [];
+  sel.innerHTML = candidates.map(a => `<option value="${esc(a.id)}">${esc(a.external_approval_id)} · ${esc(a.applicant)} · ${esc(a.type)} ¥${esc(a.amount)}（图片${a.image_count}）</option>`).join('');
+  const urlId = new URLSearchParams(location.search).get('approval');
+  const prefer = (urlId && candidates.find(a => a.id === urlId)) ? urlId : (candidates.find(a => a.image_count > 20) || candidates[0] || {}).id;
+  if (prefer) { sel.value = prefer; state.approvalId = prefer; await loadSamples(); }
+}
+
+function onSelectApproval() {
+  state.approvalId = document.getElementById('approvalSelect').value;
+  state.checked.clear();
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; state.activeJob = null; }
+  loadSamples();
+}
+
+async function loadSamples() {
+  state.data = await api('/api/compare/samples?approval_id=' + encodeURIComponent(state.approvalId));
+  renderAll();
+}
+
+function cmpItem(it) {
+  // 计算本地代码与 AI 结果的差异结构
+  if (!it.ai) return { status: 'unrun', label: '待跑 AI', cls: 'vt-gray', border: '', notes: ['尚未调用 AI 视觉识别'], aiCorrected: false };
+    const c = (state.useRaw && it.code_raw) ? it.code_raw : it.code, a = it.ai;
+  // 对账有效金额：只有正式发票 / 纸质票据才计入票据合计，行程单不计入（避免 AI 读出清单合计造成假性差异）
+  const aBillable = (a.doc_kind === 'invoice') ? (a.invoice_total || '') : (a.doc_kind === 'paper_ticket' && !(a.extra_tickets && a.extra_tickets.length) ? (a.invoice_total || '') : '');
+  const cAmt = c.invoice_total || '', aAmt = aBillable;
+  const notes = [];
+  const cNo = c.invoice_no || '', aNo = a.invoice_no || '';
+  let aiCorrected = false;
+  if (cAmt !== aAmt) {
+    if (!cAmt && aAmt) { notes.push(`本地未识别金额，AI 补出 ¥${aAmt}`); aiCorrected = true; }
+    else if (cAmt === '0.00' && aAmt && aAmt !== '0.00') { notes.push(`本地误读 0.00，AI 读出 ¥${aAmt}`); aiCorrected = true; }
+    else if (cAmt && !aAmt) {
+      const rawExtra = a.invoice_total && a.doc_kind !== 'invoice' ? `（AI 在票面读到 ¥${a.invoice_total}，但判定其为「${KIND_LABEL[a.doc_kind]||a.doc_kind}」不计入发票合计）` : `（AI 判为「${KIND_LABEL[a.doc_kind]||a.doc_kind}」）`;
+      notes.push(`本地有金额 ¥${cAmt}，AI 不计入发票${rawExtra}`);
+    }
+    else { notes.push(`金额不同：本地 ¥${cAmt} vs AI ¥${aAmt}`); }
+  }
+  if (cNo !== aNo) {
+    if (!cNo && aNo) { notes.push(`本地漏发票号，AI 补出 ${aNo}`); aiCorrected = true; }
+    else if (cNo && aNo) notes.push(`发票号不同`);
+  }
+  if (a.extra_tickets && a.extra_tickets.length) {
+    notes.push(`AI 拆出 ${a.extra_tickets.length} 张车票：${a.extra_tickets.map(x=>'¥'+x).join(' + ')}（合计 ¥${a.extra_tickets.reduce((s,x)=>s+Number(x),0).toFixed(2)}）`);
+  }
+  if (a.doc_kind === 'itinerary' && a.invoice_total) {
+    notes.push(`AI 识别为行程单，票面总金额 ¥${a.invoice_total} 仅作参考（不计入发票合计）`);
+  }
+  if (c.doc_kind !== a.doc_kind) {
+    notes.push(`类型判断：本地「${KIND_LABEL[c.doc_kind]||c.doc_kind}」 vs AI「${KIND_LABEL[a.doc_kind]||a.doc_kind}」`);
+  }
+
+  const amtMismatch = cAmt !== aAmt && !((!cAmt && !aAmt));
+  if (amtMismatch) {
+    return { status: 'diff', label: (cAmt === '0.00' && aAmt) || !cAmt ? 'AI 纠正/补出金额' : '金额不一致', cls: (!cAmt || cAmt === '0.00') ? 'vt-ai' : 'vt-bad', border: (!cAmt || cAmt === '0.00') ? 'diff-blue' : 'diff-red', notes: notes.length ? notes : ['金额有差异'], aiCorrected };
+  }
+  if (cNo !== aNo) {
+    return { status: 'diff', label: aiCorrected ? 'AI 补出缺失信息' : '发票号不一致', cls: aiCorrected ? 'vt-ai' : 'vt-bad', border: 'diff-blue', notes, aiCorrected };
+  }
+  if (notes.length) {
+    return { status: 'warn', label: '部分差异', cls: 'vt-gray', border: '', notes, aiCorrected };
+  }
+  return { status: 'same', label: '两者一致 ✔', cls: 'vt-ok', border: 'diff-green', notes: ['金额、发票号完全一致'], aiCorrected: false };
+}
+
+function calcStats(items) {
+  let ran = 0, same = 0, diff = 0, corrected = 0, bothMiss = 0;
+  let jTotal = 0, codeWin = 0, aiWin = 0, bothOk = 0;
+  let cSum = 0, aSum = 0;
+  for (const it of items) {
+    const cc = (state.useRaw && it.code_raw) ? it.code_raw : it.code;
+    const cAmt = parseFloat(cc.invoice_total || '0');
+    const aAmt = parseFloat(it.ai?.invoice_total || '0');
+    if (!isNaN(cAmt)) cSum += cAmt;
+    if (it.ai && !isNaN(aAmt)) aSum += aAmt;
+    if (!it.ai) continue;
+    ran++;
+    const cmp = cmpItem(it);
+    if (cmp.status === 'same') same++; else diff++;
+    if (cmp.aiCorrected) corrected++;
+    const g = it.gt || {};
+    if (g.winner) {
+      jTotal++;
+      if (g.winner === 'code') codeWin++;
+      else if (g.winner === 'ai') aiWin++;
+      else if (g.winner === 'both') { codeWin++; aiWin++; bothOk++; }
+    }
+  }
+  return { total: items.length, ran, same, diff, corrected, jTotal, codeWin, aiWin, cSum, aSum };
+}
+
+function renderAll() {
+  const d = state.data;
+  if (!d) return;
+  const a = d.approval, items = d.items || [];
+  document.getElementById('approvalBanner').innerHTML =
+    `<b>${esc(a.external_approval_id)}</b> · ${esc(a.applicant)} · ${esc(a.type)} · 申请金额 <b style="color:#1f2329">¥${esc(a.amount)}</b> ｜ 票据图片样本 <b>${items.length}</b> 张 ｜ <span class="muted">当前规则结论：</span>${esc(a.amount_rule || '-')}`;
+
+  const st = calcStats(items);
+  const pct = (n, den) => den ? (100 * n / den).toFixed(1) + '%' : '-';
+  const jPctCode = st.jTotal ? (100 * st.codeWin / st.jTotal).toFixed(1) + '%' : '未裁决';
+  const jPctAi = st.jTotal ? (100 * st.aiWin / st.jTotal).toFixed(1) + '%' : '未裁决';
+  document.getElementById('kpiGrid').innerHTML = `
+    <div class="kpi"><div class="lbl">已完成 AI 比对</div><div class="val">${st.ran} <span style="font-size:13px;color:#8f959e;font-weight:400">/ ${st.total} 张</span></div><div class="sub">两边结果一致：${st.same} 张 ｜ 有差异：${st.diff} 张</div></div>
+    <div class="kpi"><div class="lbl">AI 补出 / 纠正本地识别</div><div class="val" style="color:#0070d8">${st.corrected} <span style="font-size:13px;color:#8f959e;font-weight:400">张</span></div><div class="sub">含本地漏识金额、0 元误读、漏发票号</div></div>
+    <div class="kpi"><div class="lbl">基于「人工裁决」的真实准确率</div><div class="val" style="font-size:19px">代码 ${jPctCode} <span style="color:#d1d5db">|</span> AI ${jPctAi}</div><div class="sub">已裁决样本 ${st.jTotal} 张（点每行下方按钮投票）</div></div>
+    <div class="kpi"><div class="lbl">样本识别金额累计（参考）</div><div class="val" style="font-size:18px">¥${fmtNum(st.aSum.toFixed(2))} <span style="font-size:12px;color:#8f959e">AI</span></div><div class="sub">本地 OCR 简单相加：¥${fmtNum(st.cSum.toFixed(2))}（未去重）</div></div>`;
+  renderRows();
+}
+
+function fmtNum(s) {
+  const [i, d] = String(s).split('.');
+  return i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (d ? '.' + d : '');
+}
+
+function setFilter(f, btn) {
+  state.filter = f;
+  document.querySelectorAll('.fp').forEach(b => b.classList.toggle('active', b === btn));
+  renderRows();
+}
+
+function filteredItems() {
+  const items = state.data?.items || [];
+  return items.filter(it => {
+    const c = cmpItem(it);
+    if (state.filter === 'diff') return c.status === 'diff' || c.status === 'warn';
+    if (state.filter === 'disputed') return it.is_disputed;
+    if (state.filter === 'corrected') return c.aiCorrected;
+    if (state.filter === 'unrun') return !it.ai;
+    return true;
+  });
+}
+
+function renderRows() {
+  const items = filteredItems();
+  document.getElementById('shownCount').textContent = `当前显示 ${items.length} 条（已勾选 ${state.checked.size} 条）`;
+  const box = document.getElementById('rowsContainer');
+  if (!items.length) { box.innerHTML = '<div class="empty-state">当前筛选条件下没有样本</div>'; return; }
+  const runningSet = new Set((state.activeJob && state.activeJob.running_keys) || []);
+  box.innerHTML = items.map(it => {
+    const c = (state.useRaw && it.code_raw) ? it.code_raw : it.code, a = it.ai, cmp = cmpItem(it), gt = it.gt || {};
+    const isRunning = runningSet.has(it.key);
+    const checked = state.checked.has(it.key) ? 'checked' : '';
+    const imgUrl = '/api/compare/image?path=' + encodeURIComponent(it.path);
+    const aiHtml = isRunning
+      ? '<div style="padding:22px 0;color:#0070d8;font-weight:500">AI 正在识别中…</div>'
+      : (it.ai
+        ? `<div class="field-line"><span class="fl-k">${a.doc_kind==='itinerary'?'清单合计':'价税合计'}</span><span class="fl-v money ${(a.doc_kind==='invoice' && c.invoice_total===a.invoice_total)?'hl-ok':((a.doc_kind==='invoice')?'hl-bad':'')}">${a.invoice_total ? '¥'+esc(a.invoice_total) : '未提取'}</span></div>
+           <div class="field-line"><span class="fl-k">发票号码</span><span class="fl-v ${c.invoice_no===a.invoice_no?'':'hl-bad'}">${esc(a.invoice_no || '无')}</span></div>
+           <div class="field-line"><span class="fl-k">票据类型</span><span class="fl-v">${kindPill(a.doc_kind)}</span></div>
+           <div class="field-line"><span class="fl-k">开票日期</span><span class="fl-v">${esc(a.invoice_date || '-')}</span></div>
+           <div class="field-line"><span class="fl-k">购买方</span><span class="fl-v" style="font-size:12px">${esc(a.buyer_title || '-')}</span></div>
+           ${(a.extra_tickets && a.extra_tickets.length) ? `<div style="font-size:11.5px;color:#0070d8;margin-top:5px">多票拆读：${a.extra_tickets.map(x=>'¥'+esc(x)).join(' + ')}</div>` : ''}
+           <div style="font-size:11px;color:#9aa1ac;margin-top:6px">耗时 ${((it.ai_meta?.cost_ms||0)/1000).toFixed(1)}s · ${esc(it.ai_meta?.model||'')} <button class="btn sm" style="margin-left:4px;padding:1px 6px;font-size:11px" onclick="runKeys(['${it.key}'])">重跑</button></div>`
+        : (it.ai_meta?.error
+          ? `<div style="color:#e0342f;font-size:12px;padding:8px 0">识别失败：${esc(it.ai_meta.error)}</div><button class="btn sm primary" onclick="runKeys(['${it.key}'])">重新识别</button>`
+          : `<div class="muted" style="color:#8f959e;padding:10px 0 12px">尚未调用 AI</div><button class="btn sm primary" onclick="runKeys(['${it.key}'])">单独跑这条</button>`));
+
+    const codeAmtCls = (it.ai && c.invoice_total !== a.invoice_total) ? (c.invoice_total === '0.00' || !c.invoice_total ? 'hl-bad' : 'hl-bad') : '';
+    const gtBadge = gt.winner
+      ? `<span class="pill" style="background:#eef2ff;color:#4338ca;margin-bottom:4px">人工判定：${gt.winner==='code'?'代码对':(gt.winner==='ai'?'AI 对':'两者都对')}</span>` : '';
+    return `<div class="row-card ${cmp.border}">
+      <div>
+        <div class="col-title"><label style="cursor:pointer"><input type="checkbox" ${checked} onchange="toggleCheck('${it.key}', this.checked)" /> 原图样本</label>${it.is_disputed ? '<span class="pill" style="background:#fff4e5;color:#c26a00">本地存疑</span>' : ''}</div>
+        <div class="thumb-box" onclick="openBig('${imgUrl}')" title="点击放大查看原图"><img src="${imgUrl}" loading="lazy" /></div>
+        <div class="fname" title="${esc(it.name)}">${esc(it.name)}</div>
+        <div class="parent" title="${esc(it.parent)}">${esc(it.parent)}</div>
+      </div>
+      <div>
+        <div class="col-title"><span>本地代码 / OCR 识别</span>${kindPill(c.doc_kind)}</div>
+        <div class="field-line"><span class="fl-k">价税合计</span><span class="fl-v money ${codeAmtCls}">${c.invoice_total ? '¥'+esc(c.invoice_total) : '未识别'}</span></div>
+        <div class="field-line"><span class="fl-k">发票号码</span><span class="fl-v">${esc(c.invoice_no || '未识别')}</span></div>
+        <div class="field-line"><span class="fl-k">开票日期</span><span class="fl-v">${esc(c.invoice_date || '-')}</span></div>
+        <div class="field-line"><span class="fl-k">购买方</span><span class="fl-v" style="font-size:12px">${esc(c.buyer_title || '-')}</span></div>
+        <details class="ocr-fold"><summary>查看本地 OCR 原文片段</summary><pre>${esc(it.text_excerpt || '（无文本）')}</pre></details>
+      </div>
+      <div>
+        <div class="col-title"><span>AI 视觉大模型识别（看原图）</span></div>
+        ${aiHtml}
+      </div>
+      <div>
+        <div class="col-title"><span>差异结论与准确率裁决</span></div>
+        <span class="verdict-tag ${cmp.cls}">${cmp.label}</span>
+        ${gtBadge}
+        <div class="diff-notes">${cmp.notes.map(n => '• ' + esc(n)).join('<br/>')}</div>
+        <div class="judge-row">
+          <button class="jbtn ${gt.winner==='code'?'sel-code':''}" onclick="vote('${it.key}','code')" title="看原图确认本地代码识别正确">代码对</button>
+          <button class="jbtn ${gt.winner==='ai'?'sel-ai':''}" onclick="vote('${it.key}','ai')" title="看原图确认 AI 识别正确">AI 对</button>
+          <button class="jbtn ${gt.winner==='both'?'sel-both':''}" onclick="vote('${it.key}','both')">都对</button>
+          <button class="jbtn" onclick="vote('${it.key}','')">清除</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function openBig(url) {
+  document.getElementById('imgModalSrc').src = url;
+  document.getElementById('imgModal').style.display = 'flex';
+}
+function toggleCheck(key, on) {
+  if (on) state.checked.add(key); else state.checked.delete(key);
+  document.getElementById('shownCount').textContent = `当前显示 ${filteredItems().length} 条（已勾选 ${state.checked.size} 条）`;
+}
+function toggleSelectAll(on) {
+  state.checked.clear();
+  if (on) filteredItems().forEach(it => state.checked.add(it.key));
+  renderRows();
+}
+
+async function vote(key, winner) {
+  const cur = state.data.items.find(x => x.key === key);
+  if (!cur) return;
+  cur.gt = winner ? { winner } : undefined;
+  try {
+    await postJson('/api/compare/ground-truth', { key, values: { winner: winner || '' } });
+    renderAll();
+  } catch (e) {
+    alert('保存失败：' + e.message);
+  }
+}
+
+function renderProgress(job) {
+  const area = document.getElementById('progressArea');
+  if (!job) { area.innerHTML = ''; return; }
+  const pct = job.total ? Math.round(job.done * 100 / job.total) : 100;
+  area.innerHTML = `<div class="progress-wrap"><div class="bar"><i style="width:${pct}%"></i></div><span>${job.finished ? '✔ 识别完成' : 'AI 正在识别中…'} 已完成 ${job.done}/${job.total}（成功 ${job.ok}${job.failed ? '，失败 '+job.failed : ''}）</span></div>`;
+}
+
+async function runSamples(mode, force) {
+  if (!state.data) return;
+  let keys = [];
+  if (mode === 'disputed') keys = state.data.items.filter(x => x.is_disputed).map(x => x.key);
+  else if (mode === 'selected') keys = [...state.checked];
+  else keys = state.data.items.map(x => x.key);
+  if (!keys.length) return alert(mode === 'selected' ? '请先勾选要重跑的样本' : '当前没有符合该条件的票据样本');
+  return startRun(keys, force);
+}
+
+async function runKeys(keys) {
+  return startRun(keys, true);
+}
+
+async function startRun(keys, force) {
+  if (state.pollTimer) return;
+  try {
+    const res = await postJson('/api/compare/run', { approval_id: state.approvalId, keys, force });
+    state.activeJob = { job_id: res.job_id, running_keys: keys, done: 0, total: keys.length, ok: 0, failed: 0 };
+    renderProgress(state.activeJob);
+    state.pollTimer = setInterval(async () => {
+      try {
+        const job = await api('/api/compare/job?job_id=' + encodeURIComponent(res.job_id));
+        state.activeJob = job;
+        renderProgress(job);
+        renderRows();
+        if (job.finished) {
+          clearInterval(state.pollTimer); state.pollTimer = null; state.activeJob = null;
+          await loadSamples();
+        }
+      } catch (e) { /* ignore */ }
+    }, 1500);
+  } catch (e) {
+    alert('启动失败：' + e.message);
+  }
+}
+
+init().catch(e => alert('初始化失败：' + e.message));
+</script>
+</body>
+</html>

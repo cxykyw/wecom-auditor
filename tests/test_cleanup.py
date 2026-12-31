@@ -40,6 +40,14 @@ def _make_approval_graph(Session, data_root: Path, pk: str, ext: str, run_id: st
     (data_root / "quarantine" / pk / "bad.pdf").write_bytes(b"x")
     (data_root / "ai_reviews").mkdir(parents=True, exist_ok=True)
     (data_root / "ai_reviews" / f"{pk}.json").write_text("{}", encoding="utf-8")
+    (data_root / "ai_full_parse").mkdir(parents=True, exist_ok=True)
+    (data_root / "ai_full_parse" / f"{pk}.json").write_text("{}", encoding="utf-8")
+    (data_root / "ai_full_parse" / f"{pk}_cross.json").write_text("{}", encoding="utf-8")
+    (data_root / "compare_cache").mkdir(parents=True, exist_ok=True)
+    (data_root / "compare_cache" / f"fn_{pk}.json").write_text("{}", encoding="utf-8")
+    # 配置文件必须被保留
+    (data_root / "schedule_config.json").write_text('{"enabled": true}', encoding="utf-8")
+    (data_root / "token_usage.json").write_text('{"days": {}}', encoding="utf-8")
     raw_dir = data_root / "raw" / "2026" / "12" / ext
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_file = raw_dir / "att_file.pdf"
@@ -86,6 +94,14 @@ def test_cleanup_single_approval_keeps_others(tmp_path):
     # app_a 的文件被删，app_b 的文件保留
     assert not (data_root / "extracted" / "app_a").exists()
     assert not (data_root / "ai_reviews" / "app_a.json").exists()
+    assert not (data_root / "ai_full_parse" / "app_a.json").exists()
+    assert not (data_root / "ai_full_parse" / "app_a_cross.json").exists()
+    assert not (data_root / "compare_cache" / "fn_app_a.json").exists()
+    # 未删除单据的新缓存和配置文件必须保留
+    assert (data_root / "ai_full_parse" / "app_b.json").exists()
+    assert (data_root / "compare_cache" / "fn_app_b.json").exists()
+    assert (data_root / "schedule_config.json").exists()
+    assert (data_root / "token_usage.json").exists()
     assert not (data_root / "raw" / "2026" / "12" / "202612290001").exists()
     assert (data_root / "extracted" / "app_b" / "fn" / "ir.json").exists()
     assert (data_root / "raw" / "2026" / "12" / "202612290002").exists()

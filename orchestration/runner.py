@@ -233,13 +233,21 @@ class BatchRunner:
                     current_state = ap.pipeline_status
                 runner_state.update(phase="PROCESSING", current_approval_id=external_id, processed=idx, total=len(discovered_ids), action=f"正在处理 {external_id}")
 
-                # 已完成条目：采集和解析均跳过，后面统一重跑规则以反映跨审批重复。
-                if current_state in TERMINAL_ITEM_STATES:
-                    self._step_start(run_id, approval_pk, "DETAIL_CAPTURE")
-                    self._step_end(run_id, approval_pk, "DETAIL_CAPTURE", "SKIPPED")
-                    self._step_start(run_id, approval_pk, "DOWNLOAD_VERIFY")
-                    self._step_end(run_id, approval_pk, "DOWNLOAD_VERIFY", "SKIPPED")
-                    continue
+                # 已完成条目：若附件已全部下载校验且已解析完成则跳过；否则即使状态标记已完成仍继续解析（用于预解析提前写库的单据）
+                if current_state in TERMINAL_ITEM_STATES and current_state != "PENDING":
+                    has_unparsed = False
+                    with self.Session() as s:
+                        from persistence.db import Attachment as _Att, FileNode as _FN
+                        verified_cnt = s.scalar(select(func.count(_Att.id)).where(_Att.approval_id == approval_pk, _Att.download_status == "VERIFIED")) or 0
+                        ok_root_cnt = s.scalar(select(func.count(_FN.id)).where(_FN.approval_id == approval_pk, _FN.depth == 0, _FN.extract_status.in_(("OK", "UNSUPPORTED", "PARTIAL")))) or 0
+                        if verified_cnt == 0 or ok_root_cnt < verified_cnt:
+                            has_unparsed = True
+                    if not has_unparsed:
+                        self._step_start(run_id, approval_pk, "DETAIL_CAPTURE")
+                        self._step_end(run_id, approval_pk, "DETAIL_CAPTURE", "SKIPPED")
+                        self._step_start(run_id, approval_pk, "DOWNLOAD_VERIFY")
+                        self._step_end(run_id, approval_pk, "DOWNLOAD_VERIFY", "SKIPPED")
+                        continue
 
                 # 3. 详情采集（检查点：DETAIL_CAPTURED）
                 if current_state == "PENDING":
@@ -383,6 +391,12 @@ class BatchRunner:
                     stats = self.pipeline.extract_approval(approval_pk, progress_cb=lambda msg, _aid: runner_state.update(action=msg))
                     self._step_end(run_id, approval_pk, "EXTRACT", "OK")
                     self._event(run_id, "EXTRACT_DONE", f"{external_id} 附件解析完成：新处理 {stats['roots_processed']} 个根附件，跳过已完成 {stats['roots_skipped']} 个，文件树节点共 {stats['nodes']} 个")
+                    # 每单解析完立即执行本单规则核验，金额结论秒级可见，不必等整批最慢的 OCR 单子
+                    runner_state.update(action=f"已完成解析 {external_id}，正在核算金额与规则")
+                    try:
+                        run_audit_for_approval(self.Session, approval_pk, self.cfg)
+                    except Exception as _audit_ex:
+                        self._event(run_id, "AUDIT_ERROR", f"{external_id} 即时规则核验异常：{_audit_ex}", "ERROR")
                 except Exception as exc:
                     self._step_end(run_id, approval_pk, "EXTRACT", "FAILED", "PARSER_ERROR", str(exc)[:300])
                     self._mark_item_failed(approval_pk, "MANUAL_REVIEW")

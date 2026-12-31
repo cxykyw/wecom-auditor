@@ -1388,7 +1388,7 @@ def _scroll_detail_to_top(dh: int, guard, max_steps: int = 14):
     time.sleep(0.5)
 
 
-def _capture_stepwise_screens(dh: int, guard, shots_dir: Path, ext_id_hint: str, on_snapshot, max_screens: int = 8) -> list[str]:
+def _capture_stepwise_screens(dh: int, guard, shots_dir: Path, ext_id_hint: str, on_snapshot, max_screens: int = 4) -> list[str]:
     """从顶部开始每次小滚约 1.5 格（-180）逐屏截图与读取，直到滚不动或页面编号切换为止。"""
     import win32gui
 
@@ -1425,78 +1425,164 @@ def _capture_stepwise_screens(dh: int, guard, shots_dir: Path, ext_id_hint: str,
         im.save(sp)
         screens.append(str(sp))
 
-        # 小步向下滚动（约 250px，相邻屏重叠一半左右，不跳内容）
-        _wheel_step_at_neutral(dh, -180)
-        time.sleep(1.1)
+        # 按需停止下滚：拿到金额与附件栏且屏幕已见「审批流程 / 请填写审批意见」，说明核心信息已采全
+        compact_txt = (full_text or "").replace("\n", "")
+        has_amt = any(k in compact_txt for k in ("费用金额", "付款金额", "总费用金额", "申请金额", "报销金额", "金额")) and any(ch.isdigit() for ch in compact_txt)
+        has_att_label = any(k in compact_txt for k in ("附件", "费用凭证"))
+        if has_amt and has_att_label and ("审批流程" in compact_txt or "请填写审批意见" in compact_txt):
+            break
+        if has_amt and has_att_label and idx >= 1:
+            break
+
+        # 小步向下滚动，缩短停顿（由 1.1s 降至 0.55s）
+        _wheel_step_at_neutral(dh, -200)
+        time.sleep(0.55)
     return screens
 
 
+def _dismiss_stray_preview_if_any(dh: int, guard) -> None:
+    """只安全清理残留的系统「另存为 / 保存」#32770 对话框，不碰其他应用或预览窗口（保护桌面状态）。"""
+    try:
+        import win32gui
+
+        u32 = _user32()
+        dlgs = []
+        win32gui.EnumWindows(
+            lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770" else None) or True,
+            dlgs,
+        )
+        for dlg in dlgs:
+            title = win32gui.GetWindowText(dlg) or ""
+            if "另存" in title or "Save As" in title or title in ("保存", "Save"):
+                kids = []
+                win32gui.EnumChildWindows(dlg, lambda k, a: a.append((k, win32gui.GetClassName(k), win32gui.GetWindowText(k))) or True, kids)
+                for k, cls, txt in kids:
+                    if cls == "Button" and any(b in (txt or "") for b in ("取消", "Cancel")):
+                        u32.PostMessageW(k, 0x00F5, 0, 0)
+                        break
+    except Exception:
+        pass
+
+
 def _find_download_icon_rect(dh: int, rh: int, cy: int, row_rect: list[int]) -> tuple[int, int, int, int] | None:
-    """光标已在附件行悬停后，从行右侧新出现的图标中匹配「下载」箭头。"""
+    """光标已在附件行悬停（且全程未移开）时，识别该行右侧出现的「下载」向下箭头按钮。
+
+    企微附件行悬停后右侧常见 3 个图标：眼睛(预览) · 向下箭头(下载) · 立方体(收藏/详情)。
+    必须选中向下箭头（3 个时固定是中间那个），绝不能误点最右立方体或最左预览。
+    """
     from uiautomation.uiautomation import _AutomationClient
 
-    uia = _AutomationClient.instance().IUIAutomation
-    el = uia.ElementFromHandle(rh)
-    els = el.FindAll(2, uia.CreateTrueCondition())
     icons = []
-    for i in range(els.Length if isinstance(els.Length, int) else len(els)):
-        e = els.GetElement(i)
-        if e.CurrentControlType != 50006:  # ImageControl
-            continue
-        r = e.CurrentBoundingRectangle
-        dl, dt, _, _ = __import__("win32gui").GetWindowRect(dh)
-        rel = [int(r.left - dl), int(r.top - dt), int(r.right - dl), int(r.bottom - dt)]
-        w, h = rel[2] - rel[0], rel[3] - rel[1]
-        _dw_rect = __import__("win32gui").GetWindowRect(dh)
-        win_width = max(400, _dw_rect[2] - _dw_rect[0])
-        if 10 <= w <= 28 and 10 <= h <= 28 and abs((rel[1] + rel[3]) / 2 - cy) <= 14 and rel[0] > int(win_width * 0.45):
-            icons.append(tuple(rel))
-    icons.sort(key=lambda x: x[0])
+    try:
+        uia = _AutomationClient.instance().IUIAutomation
+        el = uia.ElementFromHandle(rh)
+        els = el.FindAll(2, uia.CreateTrueCondition())
+        for i in range(min(els.Length if isinstance(els.Length, int) else len(els), 2000)):
+            e = els.GetElement(i)
+            if e.CurrentControlType != 50006:  # ImageControl
+                continue
+            r = e.CurrentBoundingRectangle
+            dl, dt, _, _ = __import__("win32gui").GetWindowRect(dh)
+            rel = [int(r.left - dl), int(r.top - dt), int(r.right - dl), int(r.bottom - dt)]
+            w, h = rel[2] - rel[0], rel[3] - rel[1]
+            win_width = max(400, (r.right - r.left) and (__import__("win32gui").GetWindowRect(dh)[2] - __import__("win32gui").GetWindowRect(dh)[0]) or 680)
+            if 10 <= w <= 28 and 10 <= h <= 28 and abs((rel[1] + rel[3]) / 2 - cy) <= 18 and rel[0] > int(win_width * 0.45):
+                icons.append(tuple(rel))
+    except Exception:
+        icons = []
+    # 去重并按横坐标排序
+    uniq_icons = {}
+    for r in icons:
+        uniq_icons[(r[0] // 6, r[1] // 6)] = r
+    icons = sorted(uniq_icons.values(), key=lambda x: x[0])
+
     if not icons:
-        # WebView2 模式 UIA 无 ImageControl 节点：在行右侧区域按颜色/暗色图标列扫描下载按钮位置
+        # WebView2 模式 UIA 无 ImageControl 节点：在行右侧区域按暗色像素簇识别图标位置
         try:
             im = _print_window(dh).convert("L")
             w_img, _ = im.size
-            y1, y2 = max(0, cy - 12), min(im.height - 1, cy + 12)
+            y1, y2 = max(0, cy - 13), min(im.height - 1, cy + 13)
+            # 只扫描窗口右侧图标按钮专属带（w-230 ~ w-58），排除左侧文件名后面的「xx KB / MB」大小文字
+            scan_left = max(100, w_img - 230)
+            scan_right = max(scan_left + 20, w_img - 58)
             best_cols = []
-            for x in range(max(100, int(w_img * 0.5)), w_img - 30):
-                dark = sum(1 for yy in range(y1, y2) if im.getpixel((x, yy)) < 175)
-                if dark >= 4:
+            for x in range(scan_left, min(w_img - 5, scan_right)):
+                dark = sum(1 for yy in range(y1, y2) if im.getpixel((x, yy)) < 185)
+                if dark >= 2:
                     best_cols.append(x)
             if best_cols:
-                # 下载图标一般是一组图标中最靠右的一个（右侧通常依次为 预览/下载 或 下载/收藏）
                 clusters: list[list[int]] = []
                 for x in best_cols:
-                    if not clusters or x - clusters[-1][-1] > 14:
+                    if not clusters or x - clusters[-1][-1] > 10:
                         clusters.append([x])
                     else:
                         clusters[-1].append(x)
-                c = clusters[0] if len(clusters) == 1 else clusters[-1]
-                cx = sum(c) / len(c)
-                return (int(cx - 10), cy - 10, int(cx + 10), cy + 10)
+                # 过滤掉过窄的噪点列，并合并相邻间距过近的碎片
+                clusters = [c for c in clusters if len(c) >= 2 or (c[-1] - c[0]) >= 1]
+                if len(clusters) >= 3:
+                    # 下载箭头固定在倒数第 2 个位置（右起：最右是收藏/立方体，倒数第二是下载，更左是预览）
+                    chosen = clusters[-2]
+                elif len(clusters) == 2:
+                    # 2 个图标（预览 + 下载 或 下载 + 收藏）：用向下箭头的「竖线居中、左右对称横杆」特征识别
+                    chosen = _pick_download_cluster_by_shape(im, clusters, cy)
+                else:
+                    chosen = clusters[0]
+                cx = (chosen[0] + chosen[-1]) / 2
+                return (int(cx - 9), cy - 10, int(cx + 9), cy + 10)
         except Exception:
             pass
         return None
-    if len(icons) == 1:
-        return icons[0]
 
-    im = _grab_detail(dh)
-    tmpl = _template_image()
+    if len(icons) >= 3:
+        # UIA 下 3 个图标按左中右排序，中间的即下载箭头
+        return icons[1]
+    if len(icons) == 2:
+        # UIA 下 2 个图标：用模板匹配优先，失败时若图标间距适中选靠右（下载一般在预览右侧）
+        try:
+            im = _grab_detail(dh)
+            tmpl = _template_image()
+            best = _best_template_icon(im, tmpl, icons)
+            if best is not None:
+                return best
+        except Exception:
+            pass
+        return icons[1]
+    return icons[0]
+
+
+def _pick_download_cluster_by_shape(im, clusters: list[list[int]], cy: int) -> list[int]:
+    """2 个图标时按「向下箭头有居中竖杆 + 横向底杆」的几何特征挑选下载图标。"""
+    best_c = clusters[-1]
+    best_score = -1e9
+    for c in clusters:
+        x0, x1 = max(0, c[0] - 3), c[-1] + 4
+        cx = int(round((x0 + x1) / 2))
+        center_dark = sum(1 for yy in range(cy - 7, cy + 7) if im.getpixel((cx, yy)) < 190)
+        width_px = x1 - x0
+        score = center_dark * 3 + min(width_px, 18)
+        if score > best_score:
+            best_score = score
+            best_c = c
+    return best_c
+
+
+def _best_template_icon(im, tmpl, icons):
     t_bytes = tmpl.tobytes()
 
     def score(ic):
-        c = im.crop(ic)
+        c = im.crop(ic).convert("RGB")
         if c.size != tmpl.size:
             c = c.resize(tmpl.size)
         b_bytes = c.tobytes()
-        n = len(t_bytes)
+        n = min(len(t_bytes), len(b_bytes))
         return sum(abs(t_bytes[i] - b_bytes[i]) for i in range(0, n, 3)) / max(1, n // 3)
 
-    best = min(icons, key=score)
-    # 若模板分数不理想但有 3 个图标，下载通常是中间那个
-    if score(best) > 240 and len(icons) >= 3:
-        return icons[1]
-    return best
+    scored = [(score(ic), ic) for ic in icons]
+    scored.sort(key=lambda kv: kv[0])
+    # 模板匹配分数差距太小时交给位置规则
+    if scored[0][0] < scored[-1][0] * 0.88 or scored[0][0] < 180:
+        return scored[0][1]
+    return None
 
 
 def _bring_attachment_to_safe_band(dh: int, decl_name: str, guard, lo: int = 115, hi: int = 495, max_steps: int = 18):
@@ -1512,7 +1598,18 @@ def _bring_attachment_to_safe_band(dh: int, decl_name: str, guard, lo: int = 115
             return [], None, None
         dl, dt, _, _ = win32gui.GetWindowRect(dh)
         _, nodes = _read_detail_uia(rh, dl, dt)
-        rows = [n["rect"] for n in nodes if n["name"] == decl_name and _has_rect(n["rect"])]
+        # 模糊匹配附件行文字：兼容 OCR 同行粘了大小、文件名被截断等情形（排除审批单详情截图等留档名）
+        stem_key = Path(decl_name).stem.replace(" ", "")
+        norm_decl = decl_name.replace(" ", "")
+        rows = []
+        for n in nodes:
+            nm = (n["name"] or "").replace(" ", "")
+            if not nm or not _has_rect(n["rect"]):
+                continue
+            if nm == norm_decl or norm_decl in nm:
+                rows.append(n["rect"])
+            elif len(stem_key) >= 8 and stem_key[:10] in nm and any(ext in nm.lower() for ext in ('.pdf', '.xls', '.doc', '.jpg', '.png')):
+                rows.append(n["rect"])
         if rows:
             r = sorted(rows, key=lambda x: abs((x[1] + x[3]) / 2 - 300))[0]
             cy = (r[1] + r[3]) / 2
@@ -1710,13 +1807,14 @@ class _FetchJournal:
     所有数据库操作都静默兜底，绝不能因为记录日志失败而中断企业微信只读采集。
     """
 
-    def __init__(self, db_path: Path, run_id: str, job_id: str, max_cards: int):
+    def __init__(self, db_path: Path, run_id: str, job_id: str, max_cards: int, trigger: str = "manual_fetch"):
         from persistence.db import get_session_factory
 
         self.db_path = db_path
         self.run_id = run_id
         self.job_id = job_id
         self.max_cards = max_cards
+        self.trigger = trigger or "manual_fetch"
         self.Session = get_session_factory(db_path)
         self.last_msg = ""
         self.summary = {
@@ -1744,7 +1842,7 @@ class _FetchJournal:
                 s.add(run)
             run.started_at = run.started_at or now
             run.ended_at = ""
-            run.trigger = "manual_fetch"
+            run.trigger = self.trigger
             run.status = "RUNNING"
             run.source_adapter = "wecom_win_live"
             run.error_message = ""
@@ -1907,44 +2005,73 @@ def _download_declared_attachments(
 
             # 2) 缓存拿不准/没有：短暂借光标悬停走该单据自己的官方下载按钮，用完立刻恢复光标
             notes[decl["name"]] = reason + "，改用详情页下载按钮获取"
-            if not brought_front:
-                _bring_detail_front(dh)
-                _scroll_detail_to_top(dh, guard)
-                brought_front = True
-            dl, dt, _, _ = win32gui.GetWindowRect(dh)
-            _, r, rh = _bring_attachment_to_safe_band(dh, decl["name"], guard)
-            if r and rh:
-                try:
+            try:
+                if not brought_front:
+                    _bring_detail_front(dh)
+                    _scroll_detail_to_top(dh, guard)
+                    brought_front = True
+                dl, dt, _, _ = win32gui.GetWindowRect(dh)
+                _, r, rh = _bring_attachment_to_safe_band(dh, decl["name"], guard)
+                if r and rh:
                     cy = int(round((r[1] + r[3]) / 2))
-                    row_x = min(max(int(r[0]) + 45, 215), 465)
+                    row_x = min(max(int(r[0]) + 60, 210), 420)
                     icon_rect = None
+                    clicked = False
+                    # 光标一旦悬停到附件行上就保持不动，直到点击完成后再恢复（悬停按钮依赖光标停留）
+                    user32.SetCursorPos(dl + row_x, dt + cy)
+                    time.sleep(1.2)
                     for attempt in range(2):
                         guard()
-                        user32.SetCursorPos(dl + row_x + attempt * 6, dt + cy)
-                        time.sleep(0.8)
                         icon_rect = _find_download_icon_rect(dh, rh, cy, r)
-                        # 悬停完立即恢复用户原光标位置
-                        user32.SetCursorPos(cur_saved.x, cur_saved.y)
                         if icon_rect:
                             break
+                        # 未找到图标时光标仍在行内，换个位置再悬停等 1 秒
+                        user32.SetCursorPos(dl + row_x + (attempt + 1) * 24, dt + cy)
+                        time.sleep(1.0)
                     if icon_rect:
                         icx = (icon_rect[0] + icon_rect[2]) // 2
                         icy = (icon_rect[1] + icon_rect[3]) // 2
-                        heartbeat(f"缓存未命中，正在下载附件 {idx + 1}/{len(decls)}：{safe_name}")
-                        rh_now = _get_render_hwnd(dh) or rh
-                        _smart_click_screen(dl + icx, dt + icy, rh_now if _uia_available_on_hwnd(rh_now) else None, dh)
-                        time.sleep(0.3)
-                        if _save_via_dialog(target_file, timeout_sec=12.0):
+                        heartbeat(f"悬停识别到下载图标，点击下载附件 {idx + 1}/{len(decls)}：{safe_name}")
+                        # 真实物理点击：光标先移到图标坐标保持悬停，再按下抬起左键，确保企微识别为点击悬停按钮
+                        user32.SetCursorPos(dl + icx, dt + icy)
+                        time.sleep(0.35)
+                        user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFT DOWN
+                        time.sleep(0.08)
+                        user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFT UP
+                        time.sleep(0.4)
+                        # 光标先停在当前位置直到另存窗口弹出（避免点击后图标消失导致误判），_save_via_dialog 结束后由 finally 恢复光标
+                        if _save_via_dialog(target_file, timeout_sec=20.0):
                             got_path = target_file
                             consecutive_failures = 0
                             exclude_paths.add(str(target_file).lower())
                         else:
-                            notes[decl["name"]] = notes[decl["name"]] + "；点击下载后未在限定时间内完成另存"
+                            notes[decl["name"]] = notes[decl["name"]] + "；点击下载图标后未在限定时间内完成另存"
+                            # 企微点下载后常先把文件静默下载到本地缓存（耗时数秒至十余秒），另存窗口未及时弹出时，从缓存取回。
+                            time.sleep(3.0)
+                            retry_cache = _build_cache_index()
+                            fresh_flat = []
+                            for entries in retry_cache.values():
+                                for item in entries:
+                                    fresh_flat.append((item[0], item[1], item[2]) if len(item) >= 3 else (item[0], item[1]))
+                            cp, creason = match_cached_attachment_strict(
+                                decl, fresh_flat, submit_time=submit_time, exclude_paths=exclude_paths
+                            )
+                            if cp and Path(cp).is_file() and Path(cp).stat().st_size > 0:
+                                target_file.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copyfile(cp, target_file)
+                                got_path = target_file
+                                exclude_paths.add(str(cp).lower())
+                                notes[decl["name"]] = "点击下载后文件已进入本地缓存，已从缓存取回（" + creason + "）"
+                                heartbeat(f"另存未完成但已从本地缓存取回原件：{safe_name}")
+                        # 若误打开了文件预览窗口/详情窗口（未出现另存），尝试按 Esc / 关闭误开窗口恢复界面
+                        _dismiss_stray_preview_if_any(dh, guard)
                     else:
                         notes[decl["name"]] = notes[decl["name"]] + "；悬停后未识别到下载按钮"
-                except Exception as ex:
-                    user32.SetCursorPos(cur_saved.x, cur_saved.y)
-                    notes[decl["name"]] = notes[decl["name"]] + f"；下载异常：{str(ex)[:80]}"
+            except Exception as ex:
+                notes[decl["name"]] = notes[decl["name"]] + f"；下载异常：{str(ex)[:80]}"
+            finally:
+                # 每个附件处理完再恢复用户原光标
+                user32.SetCursorPos(cur_saved.x, cur_saved.y)
 
             if got_path and Path(got_path).exists() and Path(got_path).stat().st_size > 0:
                 dl_files.append({"name": safe_name, "path": str(got_path)})
@@ -1958,7 +2085,98 @@ def _download_declared_attachments(
     return dl_files, notes
 
 
-def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 4.2, run_id: str = "") -> dict:
+_PREWARM_Q = None
+_PREWARM_DONE = None
+
+
+def _prewarm_worker():
+    """后台预解析守护线程：边抓边把已下载附件的图片用本地 GPU/CPU OCR 写入哈希缓存（不写业务库）。"""
+    import queue as _q, zipfile
+    from core.config import load_config
+    from ingestion.ocr import HybridOCR
+
+    cfg = load_config()
+    ocr = HybridOCR(cfg)
+    while True:
+        item = _PREWARM_Q.get()
+        if item is None:
+            _PREWARM_DONE.set()
+            return
+        try:
+            files = item.get("files", [])
+            media_dirs = {}
+            for fp_str in files:
+                p = Path(fp_str)
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tiff"):
+                    try:
+                        ocr.recognize(str(p))
+                    except Exception:
+                        pass
+                elif p.suffix.lower() in (".docx", ".xlsx"):
+                    mdir = p.parent / (p.stem + "_media")
+                    media_dirs[str(mdir)] = True
+                    with zipfile.ZipFile(str(p)) as zf:
+                        for nm in zf.namelist():
+                            if (nm.startswith("word/media/") or nm.startswith("xl/media/")) and not nm.endswith("/"):
+                                out = mdir / Path(nm).name
+                                mdir.mkdir(parents=True, exist_ok=True)
+                                if not out.exists():
+                                    out.write_bytes(zf.read(nm))
+            # 统一并行预热所有内嵌图缓存（利用 pipeline 的多实例哈希预热机制，自动去重）
+            for d_str in media_dirs:
+                d = Path(d_str)
+                imgs = [p for p in d.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tiff")]
+                if imgs:
+                    _prewarm_images_batch(ocr, imgs)
+        except Exception as exc:
+            print(f"[预解析缓存跳过] {exc}", flush=True)
+
+
+def _prewarm_images_batch(ocr, imgs):
+    # GPU 下单实例串行极快；CPU 下走 pipeline 的多 worker 并行预热
+    if getattr(ocr, "use_gpu", False):
+        for p in imgs:
+            ocr.recognize(str(p))
+    else:
+        class _N:
+            def __init__(self, p):
+                self.storage_path = str(p)
+        from ingestion.pipeline import IngestionPipeline
+        pipe = IngestionPipeline.__new__(IngestionPipeline)
+        pipe.ocr = ocr
+        pipe.dirs = {"root": Path(ocr.cfg["app"]["data_dir"])}
+        pipe.cfg = ocr.cfg
+        pipe._parallel_prewarm_ocr([_N(p) for p in imgs])
+
+
+def _enqueue_live_prewarm(entry: dict, job_dir: Path):
+    global _PREWARM_Q, _PREWARM_DONE
+    import queue, threading
+    files = []
+    for a in entry.get("attachments") or []:
+        name = a.get("name") or ""
+        if name.startswith("审批单详情截图"):
+            continue  # 窗口截图不参与识别，跳过以省时间
+        sp = a.get("source_path") or ""
+        if sp:
+            p = Path(sp)
+            if not p.is_absolute():
+                p = (Path.cwd() / p).resolve()
+            if p.is_file():
+                files.append(str(p))
+    if not files:
+        return
+    if _PREWARM_Q is None:
+        _PREWARM_Q = queue.Queue()
+        _PREWARM_DONE = threading.Event()
+        t = threading.Thread(target=_prewarm_worker, daemon=True, name="live-prewarm-ocr")
+        t.start()
+    _PREWARM_Q.put({"files": files})
+
+
+def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 4.2, run_id: str = "", trigger: str = "manual_fetch") -> dict:
     _require_windows()
     import win32gui
 
@@ -2035,7 +2253,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
 
         cfg = load_config()
         db_path = Path(cfg["app"]["data_dir"]) / "database" / "auditor.db"
-        journal = _FetchJournal(db_path, run_id, job_id, max_cards)
+        journal = _FetchJournal(db_path, run_id, job_id, max_cards, trigger=trigger)
         journal.safe_start()
         journal.safe_log(st.get("message") or "正在初始化采集环境…")
         tess_dir = ""
@@ -2618,6 +2836,12 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             entry["approval_id"] = ext_id0
             catalog[ext_id0] = entry
             seen_pending_in_official.add(ext_id0)
+            # 后台预解析队列：立即把这单已下载的附件做本地 OCR 解析并写入哈希缓存，
+            # 前台继续抓下一单；正式核验时直接命中缓存秒级出金额，AI 仍在代码核验完成后才启动。
+            try:
+                _enqueue_live_prewarm(entry, job_dir)
+            except Exception:
+                pass
 
             st.update({
                 "processed": scanned_pages,
@@ -2682,6 +2906,12 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         st.update({"stage": "AUDITING", "message": f"采集完成，正在对 {len(catalog)} 张真实单据与附件原件执行规则核验与解析…"})
         _save_status(job_dir, st)
 
+        # 先等后台预解析队列把已抓附件的图片缓存识别完（通常只剩最后 1~2 张）
+        if _PREWARM_Q is not None and _PREWARM_DONE is not None:
+            st["message"] = f"等待后台预解析附件图片缓存完成（已预读 {catalog} 张单据…）…"
+            _PREWARM_Q.put(None)
+            _PREWARM_DONE.wait(timeout=180)
+            st["message"] = f"预解析就绪，正在对 {len(catalog)} 张单据执行规则核验…"
         cfg["automation"]["simulate_action_delay_ms"] = 0
         runner = BatchRunner(cfg, catalog, source_app="wecom_win_live")
 
@@ -2690,7 +2920,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         from persistence.db import (
             Approval, ApprovalField, ApprovalFlow, Attachment,
             AuditEvidence, AuditResult, ExtractedDocument, ExtractedField,
-            FileNode, ReviewHistory,
+            FileNode, InvoiceNumber, ReviewHistory,
         )
 
         ext_ids = list(catalog.keys())
@@ -2703,6 +2933,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 s.execute(delete(AuditResult).where(AuditResult.approval_id.in_(pks)))
                 s.execute(delete(ReviewHistory).where(ReviewHistory.approval_id.in_(pks)))
                 s.execute(delete(ExtractedField).where(ExtractedField.approval_id.in_(pks)))
+                s.execute(delete(InvoiceNumber).where(InvoiceNumber.approval_id.in_(pks)))
                 s.execute(delete(ExtractedDocument).where(ExtractedDocument.approval_id.in_(pks)))
                 s.execute(delete(FileNode).where(FileNode.approval_id.in_(pks)))
                 s.execute(delete(Attachment).where(Attachment.approval_id.in_(pks)))
@@ -2718,7 +2949,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         ap.amount = entry["amount"]
                 s.commit()
 
-        res = runner.run(run_id=run_id, trigger="win_live_readonly", inject_transient_fault=False)
+        res = runner.run(run_id=run_id, trigger=trigger if trigger != "manual_fetch" else "win_live_readonly", inject_transient_fault=False)
         final_msg = (
             f"真实只读采集完成：本次新采集 {len(catalog)} 张审批中单据，规则核验与报告已生成"
             + (f"；另有 {inactive_marked} 张已完结旧单已归档隐藏" if inactive_marked else "")
@@ -2782,8 +3013,9 @@ def main():
     parser.add_argument("--max-cards", type=int, default=10)
     parser.add_argument("--interval", type=float, default=4.2)
     parser.add_argument("--run-id", default="")
+    parser.add_argument("--trigger", default="manual_fetch")
     args = parser.parse_args()
-    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval, run_id=args.run_id)
+    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval, run_id=args.run_id, trigger=args.trigger)
 
 
 if __name__ == "__main__":

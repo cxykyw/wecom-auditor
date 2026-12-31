@@ -13,6 +13,8 @@ class RapidOCRLocal:
 
     name = "rapidocr_local"
     _rapid_instance = None
+    _rapid_key = None
+    _fallback_note = ""
 
     def __init__(self, cfg: dict):
         ocr_cfg = cfg.get("ocr", {})
@@ -20,16 +22,127 @@ class RapidOCRLocal:
         self.backend = str(ocr_cfg.get("backend", "rapid")).lower()
         self.timeout = int(ocr_cfg.get("timeout_sec", 90))
         self.vision_fallback = bool(ocr_cfg.get("vision_fallback", True))
+        # use_gpu 支持 True（强制开）/ False（强制关）/ "auto"（默认：检测到可用显卡自动开启，否则走 CPU）
+        raw_gpu = ocr_cfg.get("use_gpu", "auto")
+        self.gpu_mode = "auto" if (raw_gpu is None or str(raw_gpu).lower() == "auto") else ("on" if raw_gpu is True or str(raw_gpu).lower() == "true" else "off")
+        self._effective_gpu = None
+        self.num_threads = int(ocr_cfg.get("intra_threads", 0) or 0)
         self.cache_dir = Path(cfg.get("app", {}).get("data_dir", "./data")) / "ocr_cache"
+        self.result_cache_dir = Path(cfg.get("app", {}).get("data_dir", "./data")) / "ocr_result_cache"
         self.last_vision_used = False
 
-    @classmethod
-    def _get_engine(cls):
-        if cls._rapid_instance is None:
-            from rapidocr_onnxruntime import RapidOCR
+    @staticmethod
+    def gpu_status() -> dict:
+        """检测当前环境是否具备可用的 GPU 推理后端（CUDA 或 DirectML）。"""
+        try:
+            import onnxruntime as ort
+            provs = ort.get_available_providers()
+        except Exception as exc:
+            return {"installed": False, "cuda": False, "directml": False, "providers": [], "note": f"onnxruntime 读取失败：{exc}"}
+        cuda = "CUDAExecutionProvider" in provs
+        dml = "DmlExecutionProvider" in provs
+        note = "已检测到显卡加速支持（CUDA），开启后由显卡识别" if cuda else (
+            "已检测到显卡加速支持（DirectML），开启后由显卡识别，无需安装 CUDA" if dml else "未安装 GPU 加速库，当前使用 CPU 识别（Windows 可装 onnxruntime-directml 免 CUDA 开启显卡加速）"
+        )
+        return {"installed": cuda or dml, "cuda": cuda, "directml": dml, "providers": provs, "note": note}
 
-            cls._rapid_instance = RapidOCR()
-        return cls._rapid_instance
+    def _effective_use_gpu(self) -> bool:
+        if self._effective_gpu is not None:
+            return self._effective_gpu
+        if self.gpu_mode == "off":
+            self._effective_gpu = False
+        elif self.gpu_mode == "on":
+            self._effective_gpu = bool(self.gpu_status().get("installed"))
+        else:
+            # auto 模式：本机有 CUDA 或 DirectML 推理后端即自动启用显卡
+            self._effective_gpu = bool(self.gpu_status().get("installed"))
+        return self._effective_gpu
+
+    @property
+    def use_gpu(self) -> bool:
+        return self._effective_use_gpu()
+
+    def _engine_key(self):
+        return ("gpu" if self._effective_use_gpu() else "cpu", self.num_threads, self.gpu_mode)
+
+    def _get_engine(self):
+        import threading
+        if not hasattr(RapidOCRLocal, "_engine_lock"):
+            RapidOCRLocal._engine_lock = threading.Lock()
+        with RapidOCRLocal._engine_lock:
+            key = self._engine_key()
+            if RapidOCRLocal._rapid_instance is None or RapidOCRLocal._rapid_key != key:
+                eng = self._build_engine(self.gpu_mode != "off" and bool(self.gpu_status().get("installed")), self.num_threads)
+                RapidOCRLocal._rapid_instance = eng
+                note = RapidOCRLocal._fallback_note
+                actually_gpu = ("已启用" in note)
+                self._effective_gpu = actually_gpu
+                RapidOCRLocal._rapid_key = ("gpu" if actually_gpu else "cpu", self.num_threads, self.gpu_mode)
+            return RapidOCRLocal._rapid_instance
+
+    @staticmethod
+    def _build_engine(use_gpu: bool, num_threads: int = 0):
+        from rapidocr_onnxruntime import RapidOCR
+
+        kw: dict = {}
+        if num_threads and num_threads > 0:
+            # 多 worker 并行时限制单实例线程数，避免 CPU 线程超额争抢
+            kw["intra_op_num_threads"] = max(1, int(num_threads))
+            kw["inter_op_num_threads"] = 1
+        if use_gpu:
+            st = RapidOCRLocal.gpu_status()
+            if st["cuda"]:
+                try:
+                    eng = RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True, **kw)
+                    RapidOCRLocal._fallback_note = "GPU(CUDA) 加速已启用"
+                    return eng
+                except Exception as exc:
+                    RapidOCRLocal._fallback_note = f"CUDA 初始化失败，已自动回退 CPU：{str(exc)[:80]}"
+            elif st["directml"]:
+                try:
+                    eng = RapidOCR(det_use_dml=True, cls_use_dml=True, rec_use_dml=True, **kw)
+                    RapidOCRLocal._fallback_note = "GPU(DirectML) 加速已启用"
+                    return eng
+                except Exception as exc:
+                    RapidOCRLocal._fallback_note = f"DirectML 初始化失败，已自动回退 CPU：{str(exc)[:80]}"
+            else:
+                RapidOCRLocal._fallback_note = "未安装 onnxruntime-gpu（无可用 CUDA 推理环境），已自动使用 CPU"
+        else:
+            RapidOCRLocal._fallback_note = ""
+        return RapidOCR(**kw)
+
+    def backend_note(self) -> str:
+        self._get_engine()
+        return RapidOCRLocal._fallback_note
+
+    def _ocr_cache_key(self, image_path: str, enhanced: bool = False) -> str:
+        p = Path(image_path)
+        raw = p.read_bytes()
+        return hashlib.sha256(raw + (b"|enh" if enhanced else b"|raw") + f"|gpu={int(self.use_gpu)}".encode("utf-8")).hexdigest()[:32]
+
+    def _cache_get_blocks(self, key: str) -> tuple[list[dict], float] | None:
+        try:
+            fp = self.result_cache_dir / f"{key}.json"
+            if fp.is_file():
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and "blocks" in obj:
+                    return obj["blocks"], float(obj.get("conf", 0.0))
+        except Exception:
+            pass
+        return None
+
+    def _cache_put_blocks(self, key: str, blocks: list[dict], conf: float):
+        if not blocks:
+            return
+        try:
+            self.result_cache_dir.mkdir(parents=True, exist_ok=True)
+            clean = [{k: b[k] for k in ("text", "confidence", "bbox") if k in b} for b in blocks]
+            fp = self.result_cache_dir / f"{key}.json"
+            tmp = self.result_cache_dir / f"{key}.tmp"
+            tmp.write_text(json.dumps({"blocks": clean, "conf": conf}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(fp)
+        except Exception:
+            pass
 
     @staticmethod
     def _rapid_to_blocks(res) -> tuple[list[dict], float]:
@@ -79,24 +192,40 @@ class RapidOCRLocal:
         mean_conf = round(sum(all_confs) / len(all_confs), 4) if all_confs else 0.0
         return blocks, mean_conf
 
-    def recognize(self, image_path: str) -> tuple[list[dict], float]:
-        engine = self._get_engine()
-        try:
-            res, _ = engine(str(Path(image_path).resolve()))
-            blocks, mean_conf = self._rapid_to_blocks(res)
-            if blocks:
-                return blocks, mean_conf
-        except Exception:
-            pass
-        try:
-            import numpy as np
+    def _run_local_raw(self, image_path: str) -> tuple[list[dict], float]:
+        import threading
+        if not hasattr(RapidOCRLocal, "_infer_lock"):
+            RapidOCRLocal._infer_lock = threading.Lock()
+        # 全局互斥锁保证同一时刻只有一个线程调用 OCR 引擎，杜绝多实例/多线程并发导致 DirectML 驱动崩溃
+        with RapidOCRLocal._infer_lock:
+            engine = self._get_engine()
+            try:
+                res, _ = engine(str(Path(image_path).resolve()))
+                return self._rapid_to_blocks(res)
+            except Exception:
+                pass
+            try:
+                import numpy as np
+                with Image.open(image_path) as im:
+                    arr = np.array(im.convert("RGB"))[:, :, ::-1]
+                res, _ = engine(arr)
+                return self._rapid_to_blocks(res)
+            except Exception:
+                return [], 0.0
 
-            with Image.open(image_path) as im:
-                arr = np.array(im.convert("RGB"))[:, :, ::-1]
-            res, _ = engine(arr)
-            return self._rapid_to_blocks(res)
+    def recognize(self, image_path: str) -> tuple[list[dict], float]:
+        # 按图片内容哈希持久缓存：清理单据或重复重抓时直接命中缓存秒出，不重复跑 OCR
+        try:
+            ck = self._ocr_cache_key(image_path, enhanced=False)
+            hit = self._cache_get_blocks(ck)
+            if hit is not None:
+                return hit
         except Exception:
-            return [], 0.0
+            ck = None
+        blocks, mean_conf = self._run_local_raw(image_path)
+        if blocks and ck:
+            self._cache_put_blocks(ck, blocks, mean_conf)
+        return blocks, mean_conf
 
     def recognize_enhanced(self, image_path: str) -> tuple[list[dict], float]:
         """针对浅底、小字号的机打票据做灰度放大与对比度增强后补充识别。"""
@@ -208,6 +337,11 @@ class HybridOCR(RapidOCRLocal):
             timeout = min(int(ai.get("timeout_sec", 90)), 60)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            try:
+                from app.token_usage import record_usage_from_resp
+                record_usage_from_resp(data, "vision_ocr")
+            except Exception:
+                pass
             msg_obj = (data.get("choices") or [{}])[0].get("message", {}) or {}
             content = msg_obj.get("content", "") or ""
             if not content.strip():

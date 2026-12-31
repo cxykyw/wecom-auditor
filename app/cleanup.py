@@ -24,6 +24,7 @@ from persistence.db import (
     ExtractedDocument,
     ExtractedField,
     FileNode,
+    InvoiceNumber,
     ReviewHistory,
     SystemEvent,
     TaskRun,
@@ -31,6 +32,7 @@ from persistence.db import (
 )
 
 PROTECTED_SUBDIRS = {"database", "tessdata", "tools"}
+# OCR 图片哈希缓存（ocr_result_cache）跨单据复用，清理单据时绝不删除，保证重抓秒级出结果
 
 
 def _safe_data_target(raw: Path | str, data_root: Path) -> Path | None:
@@ -167,6 +169,16 @@ def _collect_cleanup_plan(
             _add_fs_target(fs_bucket, data_root / "quarantine" / a.id, data_root, "隔离文件 quarantine")
             # 3) AI 自动复核缓存 ai_reviews/<approval_pk>.json
             _add_fs_target(fs_bucket, data_root / "ai_reviews" / f"{a.id}.json", data_root, "AI 复核缓存")
+            # 3b) 新增：纯 AI 独立解析结果与交叉验证缓存 ai_full_parse/<approval_pk>.json 与 <approval_pk>_cross.json
+            afp_dir = data_root / "ai_full_parse"
+            _add_fs_target(fs_bucket, afp_dir / f"{a.id}.json", data_root, "纯 AI 解析与交叉验证缓存")
+            _add_fs_target(fs_bucket, afp_dir / f"{a.id}_cross.json", data_root, "纯 AI 解析与交叉验证缓存")
+
+            # 3c) 新增：识别比对缓存 compare_cache/<file_node_id>.json（按该单所有 FileNode.id 精确删除）
+            cmp_dir = data_root / "compare_cache"
+            if cmp_dir.is_dir():
+                for nd in s.scalars(select(FileNode).where(FileNode.approval_id == a.id)).all():
+                    _add_fs_target(fs_bucket, cmp_dir / f"{nd.id}.json", data_root, "AI 视觉比对缓存 compare_cache")
 
             # 4) 归档原件 storage_path（按具体文件删，避免误删共享目录）
             atts = list(s.scalars(select(Attachment).where(Attachment.approval_id == a.id)).all())
@@ -371,6 +383,7 @@ def execute_cleanup(Session, data_root: Path, run_ids: list[str] | None = None, 
             s.execute(delete(ExtractedDocument).where(ExtractedDocument.approval_id.in_(ap_pks)))
             s.execute(delete(FileNode).where(FileNode.approval_id.in_(ap_pks)))
             s.execute(delete(Attachment).where(Attachment.approval_id.in_(ap_pks)))
+            s.execute(delete(InvoiceNumber).where(InvoiceNumber.approval_id.in_(ap_pks)))
             s.execute(delete(ApprovalField).where(ApprovalField.approval_id.in_(ap_pks)))
             s.execute(delete(ApprovalFlow).where(ApprovalFlow.approval_id.in_(ap_pks)))
         if ap_pks or runs_del_ids:
@@ -396,26 +409,38 @@ def execute_cleanup(Session, data_root: Path, run_ids: list[str] | None = None, 
         s.execute(delete(TaskStep).where(~TaskStep.run_id.in_(select(TaskRun.run_id))))
         # 孤儿系统事件（run_id 已不存在）
         s.execute(delete(SystemEvent).where(SystemEvent.run_id != "", ~SystemEvent.run_id.in_(select(TaskRun.run_id))))
+        # 孤儿发票台账行（对应单据已被清理）
+        s.execute(delete(InvoiceNumber).where(~InvoiceNumber.approval_id.in_(select(Approval.id))))
         s.commit()
 
-    # 4) 二次扫描孤儿磁盘文件（清理期间后台 AI 复核可能刚写入了已删单据的缓存 JSON）
+    # 4) 二次扫描孤儿磁盘文件（清理期间后台 AI 可能刚写入了已删单据的缓存 JSON）
     orphan_disk_removed = 0
     with Session() as s:
         live_pks = {r[0] for r in s.execute(select(Approval.id)).all()}
-    for sub in ("ai_reviews", "extracted"):
+        live_nodes = {r[0] for r in s.execute(select(FileNode.id)).all()}
+    for sub in ("ai_reviews", "extracted", "ai_full_parse"):
         sub_dir = Path(data_root).resolve() / sub
         if not sub_dir.is_dir():
             continue
         for item in list(sub_dir.iterdir()):
             key = item.stem if item.suffix.lower() == ".json" else item.name
-            if key.startswith("app_") and key not in live_pks:
+            base_key = key[:-6] if key.endswith("_cross") else key
+            if base_key.startswith("app_") and base_key not in live_pks:
                 try:
                     if item.is_dir():
                         shutil.rmtree(item)
                     else:
                         item.unlink()
                     orphan_disk_removed += 1
-                    freed_bytes += 0
+                except OSError:
+                    pass
+    cmp_dir = Path(data_root).resolve() / "compare_cache"
+    if cmp_dir.is_dir():
+        for item in list(cmp_dir.glob("fn_*.json")):
+            if item.stem not in live_nodes:
+                try:
+                    item.unlink()
+                    orphan_disk_removed += 1
                 except OSError:
                     pass
 
@@ -483,7 +508,7 @@ def list_cleanup_overview(Session, data_root: Path) -> dict:
     # 磁盘占用概览（主要目录）
     data_root = Path(data_root)
     dir_sizes = {}
-    for name in ("raw", "extracted", "quarantine", "ai_reviews", "reports", "screenshots", "imports", "mac_bridge"):
+    for name in ("raw", "extracted", "quarantine", "ai_reviews", "ai_full_parse", "compare_cache", "ocr_cache", "diagnostics", "reports", "screenshots", "imports", "mac_bridge"):
         p = data_root / name
         dir_sizes[name] = _dir_size_bytes(p) if p.exists() else 0
     return {

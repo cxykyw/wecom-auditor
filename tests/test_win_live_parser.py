@@ -342,6 +342,46 @@ def test_truncated_ellipsis_filename_still_matched(tmp_path):
     assert len(p["declared_attachments"]) == 1
     assert p["declared_attachments"][0]["size_text"] == "99.14KB"
 
+
+def test_find_download_icon_selects_middle_download_button_not_eye_or_cube(monkeypatch):
+    """悬停按钮 3 个图标（预览眼睛 / 下载箭头 / 立方体收藏）时必须选中间下载箭头，绝不点最右立方体。"""
+    from PIL import Image
+    import adapters.wecom_win.live_collector as lc
+
+    # 构造一张 680x640 白图，在右侧画 3 组深灰色图标（位置对应用户截图：预览 ~517，下载 ~546，立方体 ~575）
+    im = Image.new("L", (680, 640), 245)
+    for cx in (517, 546, 575):
+        for dx in range(-5, 6):
+            for dy in range(-6, 7):
+                im.putpixel((cx + dx, 280 + dy), 80)
+
+    # UIA 无 ImageControl（模拟 WebView2 模式），走像素簇识别分支
+    class FakeUia:
+        def FindAll(self, *a):
+            class R:
+                Length = 0
+            return R()
+
+    class FakeEl:
+        def FindAll(self, *a):
+            class R:
+                Length = 0
+            return R()
+
+    class FakeClient:
+        IUIAutomation = type("U", (), {"ElementFromHandle": lambda self, h: FakeEl()})()
+
+    monkeypatch.setattr("uiautomation.uiautomation._AutomationClient.instance", staticmethod(lambda: FakeClient()))
+    monkeypatch.setattr(lc, "_print_window", lambda hwnd: im.convert("RGB"))
+    monkeypatch.setattr("win32gui.GetWindowRect", lambda h: (0, 0, 680, 640))
+
+    rect = lc._find_download_icon_rect(1234, 5678, 280, [160, 270, 340, 290])
+    assert rect is not None
+    cx = (rect[0] + rect[2]) / 2
+    assert abs(cx - 546) <= 5, f"应选中中间下载图标 x≈546，实际 {cx}"
+
+
+def test_truncated_ellipsis_cache_matching_extra(tmp_path):
     # 另一个节点的 … 且带完整扩展名（如 ...付款申请单.pdf）也能前后缀匹配
     cache_dir = tmp_path / "2026-12"
     cache_dir.mkdir()

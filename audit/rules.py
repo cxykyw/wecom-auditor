@@ -9,7 +9,9 @@ from typing import Any
 
 from sqlalchemy import select
 
+from audit.invoice_registry import find_duplicate_invoice_numbers, sync_invoice_registry_for_approval
 from audit.normalize import fmt_money, parse_money
+from audit.sheet_analysis import collect_approval_sheet_reports, find_clean_sheet_match
 from persistence.db import Approval, Attachment, AuditResult, ExtractedDocument, ExtractedField, FileNode
 
 
@@ -265,6 +267,19 @@ class AmountMatchRule:
                         "invoice_no": (no_f.normalized_value or "") if no_f else "",
                     }
                 )
+            # 计入纸质火车票（旧版报销凭证，无发票号；按日期/车次序号去重，支持同图多张）
+            for tf in ctx.biz_fields_of_name(ctx, "paper_ticket_total"):
+                node = ctx.node_map.get(tf.file_node_id)
+                rel = node.relative_path if node else ""
+                if "截图" in rel or "官方导出" in rel:
+                    continue
+                val = parse_money(tf.raw_value)
+                if val and val > 0:
+                    supported += val
+                    short_name = (rel.split("!/")[-1] if rel else "").replace("\\", "/").split("/")[-1]
+                    tag = tf.normalized_value.replace(":", "-")
+                    receipt_items.append({"name": f"{short_name}（纸质火车票 {tag}）", "amount": fmt_money(val), "invoice_no": "纸质火车票"})
+            diff = (form_amt - supported).quantize(Decimal("0.01"))
             comp = {
                 "form_amount": fmt_money(form_amt),
                 "receipt_sum": fmt_money(supported),
@@ -286,6 +301,34 @@ class AmountMatchRule:
             return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 小于票据合计 ¥{fmt_money(supported)}，可能属于部分报销，请确认口径", comp, ev)]
 
         if kind in ("采购申请", "付款申请"):
+            # 多工作表工作簿：若恰好一个工作表与申请金额一致、其他工作表金额明显不符，
+            # 推断其他工作表可能是历史记录/模板残留脏数据，金额按匹配工作表判定为一致，但附警告请人工确认。
+            sheet_reports = collect_approval_sheet_reports(ctx.nodes)
+            sheet_warn = find_clean_sheet_match(sheet_reports, form_amt, tol)
+            if sheet_warn:
+                matched = sheet_warn["matched_sheets"][0]
+                m_val = parse_money(matched["total"]) or form_amt
+                m_diff = (form_amt - m_val).quantize(Decimal("0.01"))
+                other_names = "、".join(s["name"] for s in sheet_warn["other_sheets"])
+                msg = (
+                    f"申请金额 ¥{fmt_money(form_amt)} 与工作表「{matched['name']}」合计 ¥{matched['total']} 一致；"
+                    f"⚠ 警告：工作簿另有工作表「{other_names}」金额与申请不符，可能是历史/脏数据（未计入本次核对），请人工确认"
+                )
+                comp = {
+                    "form_amount": fmt_money(form_amt),
+                    "list_total": matched["total"],
+                    "diff": fmt_money(m_diff),
+                    "tolerance": str(tol),
+                    "warning": True,
+                    "sheet_warning": sheet_warn,
+                    "receipt_items": [{
+                        "name": f"{sheet_warn['file']} · 工作表「{matched['name']}」",
+                        "amount": matched["total"],
+                        "invoice_no": "",
+                        "basis_label": "匹配工作表合计",
+                    }],
+                }
+                return [Finding(self.rule_id, ver, "amount", "PASS", "MEDIUM", msg, comp)]
             quotes = ctx.by_name.get("quote_total", [])
             if not quotes:
                 # 先查费用清单 Excel 的金额合计（如「金额」列合计 187.5），再退回附件付款单上的「付款金额」
@@ -374,9 +417,23 @@ class InvoiceFieldsRule:
         ok_docs = []
         for did in invoice_doc_ids:
             dfs = ctx.by_doc.get(did, [])
+            doc = next((d for d in ctx.docs if d.id == did), None)
+            doc_text = (doc.full_text or "") if doc else ""
+            inv_no_vals = [re.sub(r"\D", "", str(f.normalized_value or "")) for f in dfs if f.field_name == "invoice_no"]
+            # 定额出租车票/车费发票票面无购买方栏，购买方公司名常是销售方（出租车公司），不要求抬头；
+            # 仍正常核验发票号码、开票日期、价税合计与金额。
+            is_taxi_receipt = (
+                any(len(v) == 8 for v in inv_no_vals)
+                or "出租汽车" in doc_text
+                or "TAXI" in doc_text.upper()
+                or "车费发票" in doc_text
+            )
             problems = []
             low_fields = []
-            for fname, label in (("invoice_no", "发票号码"), ("invoice_date", "开票日期"), ("buyer_title", "购买方名称")):
+            required_fields = [("invoice_no", "发票号码"), ("invoice_date", "开票日期")]
+            if not is_taxi_receipt:
+                required_fields.append(("buyer_title", "购买方名称"))
+            for fname, label in required_fields:
                 cand = next((f for f in dfs if f.field_name == fname), None)
                 if cand is None or not cand.normalized_value:
                     problems.append(f"缺少{label}")
@@ -465,47 +522,99 @@ class DuplicateVoucherRule:
 
         inv_fields = ctx.by_name.get("invoice_no", [])
         cur_nos = sorted({f.normalized_value for f in inv_fields if f.normalized_value})
-        if cur_nos:
-            raw_others = list(
-                ctx.s.scalars(
-                    select(ExtractedField).where(
-                        ExtractedField.field_name == "invoice_no",
-                        ExtractedField.normalized_value.in_(cur_nos),
-                        ExtractedField.approval_id != ctx.approval.id,
+        # 每次核验前先把本单最新识别出的发票号码同步进发票库，确保台账与提取结果一致。
+        if inv_fields:
+            sync_invoice_registry_for_approval(ctx.s, ctx.approval.id)
+        # 同一审批单内部重复贴票：不同物理文件（不同 SHA/路径）出现相同发票号码
+        internal_by_no: dict[str, list] = defaultdict(list)
+        doc_text_by_id = {d.id: (d.full_text or "") for d in ctx.docs}
+        for f in inv_fields:
+            if not f.normalized_value:
+                continue
+            n = ctx.node_map.get(f.file_node_id)
+            sha = (n.sha256 if n and n.sha256 else "") or f.file_node_id
+            if sha not in [((ctx.node_map.get(x.file_node_id).sha256 if ctx.node_map.get(x.file_node_id) else "") or x.file_node_id) for x in internal_by_no[f.normalized_value]]:
+                internal_by_no[f.normalized_value].append(f)
+        for no, flist in sorted(internal_by_no.items()):
+            if len(flist) >= 2:
+                # 排除「多页发票」（如共7页 第1页、第2页…）：同一张多页发票每页发票号相同，不是一票多报
+                page_nos: list[str] = []
+                all_have_page = True
+                for f in flist:
+                    txt = doc_text_by_id.get(f.document_id, "")
+                    m_pg = re.search(r"第\s*(\d+)\s*页", txt)
+                    m_all = re.search(r"共\s*(\d+)\s*页", txt)
+                    if m_pg and m_all and int(m_all.group(1)) > 1:
+                        page_nos.append(m_pg.group(1))
+                    else:
+                        all_have_page = False
+                        break
+                is_multipage = all_have_page and len(set(page_nos)) == len(page_nos)
+                if not is_multipage:
+                    paths = []
+                    for f in flist:
+                        n = ctx.node_map.get(f.file_node_id)
+                        short_p = (n.relative_path if n else f.document_id).split(" -> ")[-1].split("/")[-1]
+                        if short_p not in paths:
+                            paths.append(short_p)
+                    findings.append(
+                        Finding(
+                            self.rule_id, ver, f"internal_dup:{no}", "REVIEW", "MEDIUM",
+                            f"【警告】发票号码 {no} 在同一审批单内重复附票（{len(flist)} 张不同文件），疑似重复报销；仅作警告提示，不阻断流程，请人工核实",
+                            {"invoice_no": no, "files": paths, "warning": True},
+                            ctx.evidence_from_fields(flist),
+                        )
                     )
-                ).all()
-            )
-            other_node_ids = {f.file_node_id for f in raw_others}
-            other_nodes = {n.id: n.relative_path for n in ctx.s.scalars(select(FileNode).where(FileNode.id.in_(list(other_node_ids)))).all()} if other_node_ids else {}
-            others = [f for f in raw_others if not ctx.is_archive_label(other_nodes.get(f.file_node_id, ""))]
-            by_no: dict[str, list[ExtractedField]] = defaultdict(list)
-            for f in others:
-                by_no[f.normalized_value].append(f)
-            for no, ofields in sorted(by_no.items()):
-                other_app_ids = sorted({f.approval_id for f in ofields})
-                labels = []
-                for oid in other_app_ids:
-                    oa = ctx.s.get(Approval, oid)
-                    labels.append(oa.external_approval_id if oa else oid)
+        if cur_nos:
+            # 跨审批查重以数据库「发票号码台账」invoice_numbers 为准：只比对其他审批单已登记的发票号。
+            dup_records = find_duplicate_invoice_numbers(ctx.s, cur_nos, ctx.approval.id)
+            by_no: dict[str, list] = defaultdict(list)
+            for rec in dup_records:
+                by_no[rec.invoice_no].append(rec)
+            for no, recs in sorted(by_no.items()):
+                labels = sorted({r.external_approval_id or r.approval_id for r in recs})
+                hist_files = sorted({r.file_name for r in recs if r.file_name})
+                hist_hints = "、".join(hist_files[:2]) if hist_files else ""
                 cur_f = next(f for f in inv_fields if f.normalized_value == no)
                 ev = ctx.evidence_from_fields([cur_f])
-                for of in ofields[:3]:
-                    ev.extend(ctx.evidence_from_fields([of], limit=1))
+                for rec in recs[:3]:
+                    ev.append({
+                        "document_id": rec.document_id,
+                        "file_node_id": rec.file_node_id,
+                        "source_locator": f"历史单据 {rec.external_approval_id} 发票台账记录：{rec.file_name or rec.invoice_no}",
+                        "excerpt": f"发票号码 {rec.invoice_no} 已于 {rec.first_seen_at} 登记（申请人 {rec.applicant or '-'}，金额 {rec.amount or '-'}）",
+                        "file_path": "",
+                        "bbox_json": "[]",
+                    })
+                registry_matches = [
+                    {
+                        "invoice_no": r.invoice_no,
+                        "external_approval_id": r.external_approval_id,
+                        "applicant": r.applicant,
+                        "file_name": r.file_name,
+                        "amount": r.amount,
+                        "invoice_date": r.invoice_date,
+                        "first_seen_at": r.first_seen_at,
+                    }
+                    for r in recs[:5]
+                ]
                 findings.append(
                     Finding(
                         self.rule_id,
                         ver,
                         f"inv:{no}",
-                        "MISMATCH",
-                        "HIGH",
-                        f"发票号码 {no} 重复出现在其他审批单（{', '.join(labels)}），疑似一票多报",
-                        {"invoice_no": no, "related_approvals": labels},
+                        "REVIEW",
+                        "MEDIUM",
+                        f"【警告】发票号码 {no} 已在其他单据（{', '.join(labels)}）登记过"
+                        + (f"，历史票据：{hist_hints}" if hist_hints else "")
+                        + "，存在重复报销风险；仅作警告提示，不阻断流程，请人工核实",
+                        {"invoice_no": no, "related_approvals": labels, "warning": True, "registry_matches": registry_matches},
                         ev,
                     )
                 )
 
         if not findings:
-            return [Finding(self.rule_id, ver, "summary", "PASS", "INFO", "未发现 SHA-256 重复文件或跨审批重复发票号码")]
+            return [Finding(self.rule_id, ver, "summary", "PASS", "INFO", "未发现 SHA-256 重复文件；已与发票号码台账比对，发票号码唯一无重复")]
         return findings
 
 

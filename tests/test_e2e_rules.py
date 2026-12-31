@@ -49,8 +49,8 @@ def test_amount_and_retry_and_duplicates(full_run):
 
     # 扫描图片 OCR 发票号与 PDF 文本层发票号跨审批重复识别一致。
     for ext in ("BX-2026-0003", "BX-2026-0004"):
-        dups = _results_for(S, ext, "MISMATCH", "DUPLICATE_VOUCHER")
-        assert any("24312000000666666666" in r.message for r in dups)
+        dups = _results_for(S, ext, "REVIEW", "DUPLICATE_VOUCHER")
+        assert any("24312000000666666666" in r.message and "警告" in r.message for r in dups)
 
     # 字节级 SHA-256 重复。
     sha_dups = _results_for(S, "BX-2026-0005", "MISMATCH", "DUPLICATE_VOUCHER")

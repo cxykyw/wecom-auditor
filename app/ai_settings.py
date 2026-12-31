@@ -84,7 +84,10 @@ def get_ai_settings_view(cfg: dict) -> dict[str, Any]:
         "api_key_masked": ("***" + api_key[-4:]) if len(api_key) >= 8 else ("已配置" if api_key else ""),
         "timeout_sec": int(ai.get("timeout_sec", 90) or 90),
         "vision_fallback": bool(ocr_cfg.get("vision_fallback", True)),
+        "use_gpu": ocr_cfg.get("use_gpu", "auto"),
+        "gpu_status": __import__("ingestion.ocr", fromlist=["RapidOCRLocal"]).RapidOCRLocal.gpu_status(),
         "presets": PROVIDER_PRESETS,
+        "token_usage": __import__("app.token_usage", fromlist=["get_token_usage_summary"]).get_token_usage_summary(),
     }
 
 
@@ -95,6 +98,8 @@ def save_ai_settings(cfg: dict, body: dict[str, Any]) -> dict[str, Any]:
     timeout_sec = max(10, min(timeout_sec, 600))
     enabled = bool(body.get("enabled", True))
     vision_fallback = bool(body.get("vision_fallback", True))
+    raw_gpu = body.get("use_gpu", cfg.get("ocr", {}).get("use_gpu", "auto"))
+    use_gpu = "auto" if (raw_gpu in ("auto", None, "")) else (True if raw_gpu is True or str(raw_gpu) in ("true", "1") else False)
 
     if enabled and not base_url:
         raise ValueError("启用 AI 复核时必须填写接口地址 base_url（例如 https://api.moonshot.cn/v1）")
@@ -127,11 +132,13 @@ def save_ai_settings(cfg: dict, body: dict[str, Any]) -> dict[str, Any]:
         ai_patch["api_key"] = current_key
 
     # 若启用 AI 但密钥为空，提示本地 Ollama 场景可免密钥，不强行拦截
-    _core_cfg.save_local_override({"ai_assist": ai_patch, "ocr": {"vision_fallback": vision_fallback}})
+    _core_cfg.save_local_override({"ai_assist": ai_patch, "ocr": {"vision_fallback": vision_fallback, "use_gpu": use_gpu}})
 
     # 就地更新内存字典，让所有共享 cfg 引用的 OCR/Runner 实例立即读到新配置
     ai_prev.update(ai_patch)
-    cfg.setdefault("ocr", {})["vision_fallback"] = vision_fallback
+    ocr_now = cfg.setdefault("ocr", {})
+    ocr_now["vision_fallback"] = vision_fallback
+    ocr_now["use_gpu"] = use_gpu
 
     return {"ok": True, "settings": get_ai_settings_view(cfg), "message": "AI 接口设置已保存并立即生效"}
 
@@ -174,6 +181,11 @@ def run_ai_connection_test(body: dict[str, Any]) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        try:
+            from app.token_usage import record_usage_from_resp
+            record_usage_from_resp(data, "test")
+        except Exception:
+            pass
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:400]
         raise RuntimeError(f"平台返回 HTTP {exc.code}：{detail}") from exc
