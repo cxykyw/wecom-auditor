@@ -243,7 +243,7 @@ def _amount_brief(results) -> dict:
         "amount_status": get("status"),
         "amount_diff": comp.get("diff", ""),
         "amount_form": comp.get("form_amount") or comp.get("budget_amount") or "",
-        "amount_receipt_sum": comp.get("receipt_sum") or comp.get("quote_amount") or comp.get("payment_amount") or "",
+        "amount_receipt_sum": comp.get("receipt_sum") or comp.get("quote_amount") or comp.get("payment_amount") or comp.get("list_total") or "",
     }
 
 
@@ -358,6 +358,50 @@ def collect_approval_detail(ctx: AppContext, approval_id: str) -> dict | None:
         }
 
 
+def _calc_duration_sec(started_at: str, ended_at: str, status: str = "") -> int | None:
+    try:
+        from datetime import datetime, timezone
+
+        t1 = datetime.fromisoformat((started_at or "").replace("Z", "+00:00"))
+        if ended_at:
+            t2 = datetime.fromisoformat(ended_at.replace("Z", "+00:00"))
+        elif status in ("RUNNING", "CREATED", "PROCESSING", "CONNECTING", "DISCOVERING"):
+            t2 = datetime.now(t1.tzinfo or timezone.utc)
+        else:
+            return None
+        return max(0, int((t2 - t1).total_seconds()))
+    except Exception:
+        return None
+
+
+def _run_list_note(r: TaskRun, summary: dict, is_fetch: bool) -> str:
+    if r.error_message and r.status in ("FAILED", "PARTIAL"):
+        return r.error_message
+    if is_fetch:
+        outcome = summary.get("outcome", "")
+        if outcome in ("no_new", "empty_pending") and summary.get("result_note"):
+            return summary["result_note"]
+        parts = []
+        if summary.get("new_collected") is not None:
+            parts.append(f"新采集 {summary['new_collected']} 张")
+        if summary.get("official_pending_total"):
+            parts.append(f"官方待办 {summary['official_pending_total']} 张")
+        if summary.get("inactive_marked"):
+            parts.append(f"归档完结旧单 {summary['inactive_marked']} 张")
+        if summary.get("mismatch_or_missing_findings") is not None:
+            parts.append(f"异常/缺失 {summary['mismatch_or_missing_findings']} · 待复核 {summary.get('review_findings', 0)}")
+        if parts:
+            return " · ".join(parts)
+        if r.status in ("RUNNING", "CREATED", "PROCESSING", "CONNECTING", "DISCOVERING"):
+            return "正在后台执行，点击查看实时过程"
+        return summary.get("result_note") or "执行结束"
+    if r.error_message:
+        return r.error_message
+    if summary.get("mismatch_or_missing_findings") is not None:
+        return f"异常/缺失 {summary['mismatch_or_missing_findings']} · 待复核 {summary.get('review_findings', 0)}"
+    return "执行中"
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "WeComAuditorMVP/1.0"
 
@@ -452,6 +496,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_bootstrap()
             elif path == "/api/runs":
                 self._api_runs()
+            elif path.startswith("/api/runs/") and path.endswith("/execution"):
+                run_id = path[len("/api/runs/") : -len("/execution")].strip("/")
+                self._api_run_execution(run_id)
             elif path == "/api/overview":
                 self._api_overview(q.get("run_id", ""))
             elif path == "/api/approvals":
@@ -631,23 +678,84 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_runs(self):
         with CTX.Session() as s:
-            runs = s.scalars(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(30)).all()
+            runs = s.scalars(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(100)).all()
             out = []
             for r in runs:
                 summary = json.loads(r.summary_json or "{}")
+                is_fetch = summary.get("execution_kind") == "fetch" or r.trigger == "manual_fetch"
                 out.append(
                     {
                         "run_id": r.run_id,
                         "status": r.status,
                         "source_adapter": r.source_adapter,
+                        "trigger": r.trigger,
+                        "is_fetch": is_fetch,
                         "started_at": r.started_at,
                         "ended_at": r.ended_at,
+                        "duration_sec": _calc_duration_sec(r.started_at, r.ended_at, r.status),
                         "error_message": r.error_message,
                         "summary": summary,
-                        "resumable": r.status != "COMPLETED",
+                        "note": _run_list_note(r, summary, is_fetch),
+                        "has_report": bool(summary.get("report_path") and Path(str(summary.get("report_path"))).is_file()),
+                        "resumable": (not is_fetch) and r.source_adapter not in ("wecom_win_live", "wecom_mac_live") and r.status not in ("COMPLETED", "RUNNING"),
                     }
                 )
             self._send_json({"runs": out})
+
+    def _api_run_execution(self, run_id: str):
+        with CTX.Session() as s:
+            run = s.get(TaskRun, run_id)
+            if not run:
+                self._send_json({"error": "执行记录不存在"}, 404)
+                return
+            summary = json.loads(run.summary_json or "{}")
+            is_fetch = summary.get("execution_kind") == "fetch" or run.trigger == "manual_fetch"
+            from sqlalchemy import literal_column
+
+            events = list(s.scalars(select(SystemEvent).where(SystemEvent.run_id == run_id).order_by(literal_column("rowid"))).all())
+            steps = list(s.scalars(select(TaskStep).where(TaskStep.run_id == run_id).order_by(TaskStep.started_at)).all())
+            approvals = list(s.scalars(select(Approval).where(Approval.run_id == run_id).order_by(Approval.created_at)).all())
+            pks = [a.id for a in approvals]
+            amt_map = {}
+            att_total: dict[str, int] = {}
+            att_verified: dict[str, int] = {}
+            if pks:
+                for ar in s.scalars(select(AuditResult).where(AuditResult.approval_id.in_(pks), AuditResult.rule_id == "AMOUNT_MATCH")).all():
+                    amt_map[ar.approval_id] = ar.status
+                for att in s.scalars(select(Attachment).where(Attachment.approval_id.in_(pks))).all():
+                    att_total[att.approval_id] = att_total.get(att.approval_id, 0) + 1
+                    if att.download_status == "VERIFIED":
+                        att_verified[att.approval_id] = att_verified.get(att.approval_id, 0) + 1
+            self._send_json({
+                "run": {
+                    "run_id": run.run_id, "status": run.status, "source_adapter": run.source_adapter,
+                    "trigger": run.trigger, "is_fetch": is_fetch, "started_at": run.started_at,
+                    "ended_at": run.ended_at, "duration_sec": _calc_duration_sec(run.started_at, run.ended_at, run.status),
+                    "error_message": run.error_message, "summary": summary,
+                    "has_report": bool(summary.get("report_path") and Path(str(summary.get("report_path"))).is_file()),
+                },
+                "events": [
+                    {"time": e.created_at, "level": e.level, "event_type": e.event_type, "message": e.message}
+                    for e in events
+                ],
+                "steps": [
+                    {
+                        "step_name": st.step_name, "status": st.status, "started_at": st.started_at,
+                        "ended_at": st.ended_at, "error_message": st.error_message,
+                    }
+                    for st in steps
+                ],
+                "items": [
+                    {
+                        "id": a.id, "external_approval_id": a.external_approval_id,
+                        "approval_type": a.approval_type, "applicant": a.applicant,
+                        "amount": a.amount, "status": a.status, "pipeline_status": a.pipeline_status,
+                        "amount_status": amt_map.get(a.id, ""),
+                        "att_total": att_total.get(a.id, 0), "att_verified": att_verified.get(a.id, 0),
+                    }
+                    for a in approvals
+                ],
+            })
 
     def _api_overview(self, run_id: str):
         with CTX.Session() as s:
@@ -896,7 +1004,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _latest_fetch_job_dir(self) -> Path | None:
         root = self._fetch_jobs_root()
-        dirs = [p for p in root.iterdir() if p.is_dir() and p.name.startswith("fetch_")]
+        dirs = [p for p in root.iterdir() if p.is_dir() and p.name.startswith(("fetch_", "winfetch_"))]
         if not dirs:
             return None
         # 优先返回仍在运行的任务，否则取最新目录
@@ -998,12 +1106,29 @@ class Handler(BaseHTTPRequestHandler):
 
             max_cards = max(1, min(int(body.get("max_cards", 10) or 10), 20))
             job_id = "winfetch_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
+            run_id = "run_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
             job_dir = self._fetch_jobs_root() / job_id
             job_dir.mkdir(parents=True, exist_ok=True)
+            # 点击抓取即预建一条执行记录，保证「无新单 / 中途失败 / 采到新单」都能在运行记录里查到本次完整过程
+            with CTX.Session() as s:
+                s.add(TaskRun(
+                    run_id=run_id, started_at=utc_now(), trigger="manual_fetch", status="RUNNING",
+                    source_adapter="wecom_win_live",
+                    summary_json=json.dumps({
+                        "execution_kind": "fetch", "job_id": job_id, "max_cards": max_cards,
+                        "outcome": "running", "result_note": "", "new_collected": 0,
+                    }, ensure_ascii=False),
+                ))
+                s.add(SystemEvent(
+                    event_id="ev_" + uuid.uuid4().hex[:16], run_id=run_id, level="INFO",
+                    event_type="FETCH_CLICK", message=f"点击「开始抓取」（任务编号 {job_id}，单次新采上限 {max_cards} 张）",
+                    created_at=utc_now(),
+                ))
+                s.commit()
             (job_dir / "status.json").write_text(json.dumps({
                 "job_id": job_id, "running": True, "done": False, "ok": False,
                 "stage": "LAUNCH", "message": "正在后台启动只读采集（请勿操作企业微信窗口）…",
-                "processed": 0, "total": max_cards, "count": 0, "run_id": "", "updated_at": time.time(),
+                "processed": 0, "total": max_cards, "count": 0, "run_id": run_id, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
 
             env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONPATH=str(PROJECT_ROOT))
@@ -1013,6 +1138,7 @@ class Handler(BaseHTTPRequestHandler):
                     [
                         sys.executable, "-X", "utf8", "-m", "adapters.wecom_win.live_collector",
                         "--job-dir", str(job_dir), "--job-id", job_id, "--max-cards", str(max_cards),
+                        "--run-id", run_id,
                     ],
                     cwd=str(PROJECT_ROOT),
                     env=env,
@@ -1022,7 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             finally:
                 log_fp.close()
-            self._send_json({"job_id": job_id, "status": "STARTED"})
+            self._send_json({"job_id": job_id, "run_id": run_id, "status": "STARTED"})
 
     def _api_mac_fetch_status(self, job_id: str):
         job_dir = None

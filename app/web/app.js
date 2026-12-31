@@ -47,7 +47,7 @@ const STATUS_LABELS = {
   DOWNLOADING: '下载中', DOWNLOAD_VERIFIED: '下载已校验', EXTRACTION_RUNNING: '解析中',
   AUDIT_DONE: '核验完成', MANUAL_REVIEW: '待人工复核', RETRYABLE: '待重试/续跑',
   BLOCKED: '已阻塞', FAILED: '失败', COMPLETED: '已完成', PARTIAL: '部分完成',
-  PROCESSING: '处理中', CREATED: '已创建', DISCOVERING: '发现列表中', CONNECTING: '连接检查中',
+  PROCESSING: '处理中', CREATED: '已创建', DISCOVERING: '发现列表中', CONNECTING: '连接检查中', RUNNING: '执行中',
 };
 const ST_LABEL = (s) => STATUS_LABELS[s] || s || '-';
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -72,6 +72,7 @@ function toast(msg, ms = 3400) {
 
 function switchPage(page) {
   state.page = page;
+  if (page !== 'runs' && window.__runsTimer) { clearTimeout(window.__runsTimer); window.__runsTimer = null; }
   document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.page === page));
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
   if (page === 'sim') loadSimList();
@@ -205,20 +206,21 @@ function pollLiveFetch(jobId) {
       liveFetchTimer = null;
       if (btn) { btn.disabled = false; btn.textContent = '开始抓取'; }
       if (stEl) {
-        stEl.textContent = st.ok ? (st.run_id ? `已抓取 ${st.count || 0} 张，AI 自动复核中` : (st.message || '最新单据已抓取，无需重复采集')) : (st.message || '未抓到单据');
+        stEl.textContent = st.ok ? ((st.count || 0) > 0 ? `已抓取 ${st.count} 张，AI 自动复核中` : (st.message || '最新单据已抓取，无需重复采集')) : (st.message || '未抓到单据');
         liveFetchClearTimer = setTimeout(() => { if (stEl) stEl.textContent = ''; }, 15000);
       }
-      if (st.ok && st.run_id) {
+      if (st.ok && st.run_id && (st.count || 0) > 0) {
         state.runId = st.run_id;
         state.selectedApprovalId = '';
         await loadRunsSelect(st.run_id);
         await refreshAll();
       } else if (st.ok) {
-        toast(st.message || '最新单据已抓取过，本次无新单据需要解析', 5200);
+        toast((st.message || '本次无新单据需要解析') + '（已记入「运行记录」）', 5600);
         await refreshAll();
       } else {
-        toast(st.message || '未抓到审批单', 5200);
+        toast((st.message || '未抓到审批单') + '（详情见「运行记录」）', 6200);
       }
+      if (state.page === 'runs') loadRuns().catch(() => {});
     } catch (e) { /* 短暂网络波动忽略 */ }
   }, 2000);
 }
@@ -600,14 +602,15 @@ function toggleArchiveChildren(attId) {
 function buildNativeFormModel(d) {
   const a = d.approval;
   const extra = a.form_extra || {};
-  const skipKeys = new Set(['导入来源', '上游凭证附件名', '附件栏原始值', '事由说明', '申请人', '审批编号', '附件', '费用凭证', '总费用金额']);
+  const skipKeys = new Set(['导入来源', '上游凭证附件名', '附件栏原始值', '已下载原件数', '事由说明', '申请人', '审批编号', '附件', '费用凭证', '总费用金额']);
+  const isSkippedField = (k) => skipKeys.has(k) || String(k || '').startsWith('声明附件');
   const kv = {};
-  for (const f of d.fields || []) if (!skipKeys.has(f.field_key)) kv[f.field_key] = f.raw_value;
-  for (const [k, v] of Object.entries(extra)) if (!skipKeys.has(k) && kv[k] === undefined) kv[k] = String(v);
+  for (const f of d.fields || []) if (!isSkippedField(f.field_key)) kv[f.field_key] = f.raw_value;
+  for (const [k, v] of Object.entries(extra)) if (!isSkippedField(k) && kv[k] === undefined) kv[k] = String(v);
   const rawHead = (a.raw_form_text || '').split('截图 OCR 原文')[0];
   for (const line of rawHead.split(/\r?\n/)) {
     const m = line.match(/^([^：:\n]{1,14})[：:]\s*(.*)$/);
-    if (m && !/^(来源|读取时间|单据标题)/.test(m[1])) kv[m[1].trim()] = m[2].trim();
+    if (m && !isSkippedField(m[1].trim()) && !/^(来源|读取时间|单据标题)/.test(m[1])) kv[m[1].trim()] = m[2].trim();
   }
 
   const nodeMap = Object.fromEntries((d.file_tree || []).map(n => [n.id, n.relative_path]));
@@ -622,7 +625,7 @@ function buildNativeFormModel(d) {
   }
   if (!kv['提交时间'] && a.created_at) kv['提交时间'] = String(a.created_at).replace('T', ' ').slice(0, 16);
 
-  let amountVal = kv['费用金额'] || kv['总费用金额'] || a.amount || '';
+  let amountVal = kv['费用金额'] || kv['付款金额'] || kv['总费用金额'] || a.amount || '';
   let upper = '';
   const offAmountM = officialText.match(/费用金额\s+([0-9,\.]+)\s*元（([^）]+)）/);
   const upM = String(amountVal).match(/（([^）]+)）/) || (offAmountM ? [offAmountM[0], offAmountM[2]] : null);
@@ -657,10 +660,17 @@ function buildNativeFormModel(d) {
     pushRow('费用金额', amountVal, upper ? '大写：' + upper : '');
     pushRow('发生日期', kv['发生日期']);
     pushRow('备注', kv['备注']);
+  } else if (kv['付款金额'] || a.approval_type === '付款申请') {
+    pushRow('付款金额', amountVal, upper ? '大写：' + upper : '');
+    for (const [k, v] of Object.entries(kv)) {
+      if (k === '付款金额' || isSkippedField(k) || rows.some(r => r.label === k)) continue;
+      if (['提交时间', '所在部门'].includes(k)) continue;
+      pushRow(k, v, '', true);
+    }
   } else {
     pushRow('金额', amountVal);
     for (const [k, v] of Object.entries(kv)) {
-      if (!skipKeys.has(k) && !rows.some(r => r.label === k)) pushRow(k, v, '', true);
+      if (!isSkippedField(k) && !rows.some(r => r.label === k)) pushRow(k, v, '', true);
     }
   }
   const bizAtts = (d.attachments || []).filter(x => !isArchiveMaterial(x.source_name));
@@ -668,21 +678,80 @@ function buildNativeFormModel(d) {
   return { rows, bizAtts, archAtts };
 }
 
+function normalizeFlowForView(flow) {
+  if (!flow || !flow.length) return [];
+  // 兼容早期采集把整段流程塞进一个 approver 字段的脏数据：在「角色·状态」处切开重新拆行
+  const expanded = [];
+  const roleMark = '(?:直接部门负责人|部门负责人|审批人|办理人|抄送人|发起人|负责人)\\s*[·•]\\s*(?:已同意|审批中或签|审批中|待审批|未开始)';
+  flow.forEach((f, idx) => {
+    const rawApp = String(f.approver || '');
+    if ((f.approver || '').length > 30 && (f.status || '') === '') {
+      const cutRe = new RegExp(roleMark, 'g');
+      const marks = [];
+      let m;
+      while ((m = cutRe.exec(rawApp)) !== null) marks.push(m.index);
+      if (marks.length >= 2) {
+        marks.forEach((pos, k) => {
+          const seg = rawApp.slice(pos, k + 1 < marks.length ? marks[k + 1] : rawApp.length);
+          seg.split(/[、,，;；]+/).forEach(p => {
+            const s = p.trim();
+            if (s) expanded.push({ node_index: expanded.length, _seg: s });
+          });
+        });
+        return;
+      }
+    }
+    expanded.push({ ...f, node_index: idx });
+  });
+  const out = [];
+  let curRole = '审批节点', curStatus = '';
+  expanded.forEach(item => {
+    if (item._seg !== undefined) {
+      const s = item._seg;
+      const rm = s.match(/^(直接部门负责人|部门负责人|审批人|办理人|抄送人|发起人|负责人)\s*[·•]\s*(已同意|审批中或签|审批中|待审批|未开始)$/);
+      if (rm) { curRole = rm[1]; curStatus = rm[2]; return; }
+      const mm = s.match(/^(.+?)\s+(已同意|已通过|审批中)\s*[·•]\s*(\d{1,4}\/\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2})$/);
+      if (mm) {
+        out.push({ node_name: curRole, approver: mm[1].trim(), status: mm[2], action: mm[2], acted_at: mm[3], comment: '' });
+      } else {
+        // 形如「已同意·12/30 17:12」的纯状态时间片，补到上一个人名下，不单独作为人名
+        const stOnly = s.match(/^(已同意|已通过|审批中|待审批)\s*[·•]\s*(\d{1,4}\/\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2})$/);
+        if (stOnly && out.length) {
+          out[out.length - 1].acted_at = stOnly[2];
+          out[out.length - 1].status = stOnly[1];
+          out[out.length - 1].action = stOnly[1];
+        } else if (s.length <= 20 && !/^(已同意|已通过|审批中|待审批)/.test(s)) {
+          out.push({ node_name: curRole, approver: s, status: curStatus || '待审批', action: curStatus || '待审批', acted_at: '', comment: '' });
+        }
+      }
+      return;
+    }
+    out.push(item);
+  });
+  return out;
+}
+
 function renderFlowHtml(flow) {
-  if (!flow || !flow.length) return '<div class="muted small" style="padding:8px 0">未采集到流程节点</div>';
-  return `<div class="wc-flow">${flow.map((f, i) => {
+  const list = normalizeFlowForView(flow);
+  if (!list.length) return '<div class="muted small" style="padding:8px 0">未采集到流程节点</div>';
+  return `<div class="wc-timeline">${list.map((f, i) => {
     const txt = `${f.status || ''} ${f.action || ''}`;
-    const done = /已同意|已通过|已完成/.test(txt);
+    const done = /已同意|已通过|已完成|已提交|已抄送/.test(txt);
     const doing = !done && /审批中|处理中|办理中/.test(txt);
-    const cls = done ? 'tl-done' : (doing ? 'tl-doing' : 'tl-todo');
-    const stLabel = done ? '已同意' : (doing ? '审批中' : (f.status === '未开始' ? '未开始' : (f.action || f.status || '待处理')));
-    const sub = [f.acted_at || '', f.comment || ''].filter(Boolean).join(' · ');
-    return `<div class="wc-flow-node ${cls}">
-      <div class="wc-flow-avatar">${esc((f.approver || f.node_name || '审').slice(0, 1))}</div>
-      ${i < flow.length - 1 ? '<div class="wc-flow-line"></div>' : ''}
-      <div class="wc-flow-body">
-        <div class="wc-flow-top"><b>${esc(f.approver || f.node_name)}</b><span class="wc-flow-role">${esc(f.node_name)}</span><span class="wc-flow-status">${esc(stLabel)}</span></div>
-        ${sub ? `<div class="wc-flow-sub">${esc(sub)}</div>` : ''}
+    const rejected = /驳回|撤回/.test(txt);
+    const cls = rejected ? 'tl-rej' : (done ? 'tl-done' : (doing ? 'tl-doing' : 'tl-todo'));
+    const stLabel = rejected ? '已驳回' : (done ? (f.node_name === '抄送人' ? '已抄送' : '已同意') : (doing ? (f.action && f.action.includes('或签') ? '审批中 · 或签' : '审批中') : (f.status || '待处理')));
+    const timeTxt = String(f.acted_at || '').replace(/^\d{4}[-/年]/, (m) => m);
+    const sub = [timeTxt, f.comment || ''].filter(Boolean).join(' · ');
+    return `<div class="wc-tl-item ${cls}">
+      <div class="wc-tl-rail"><span class="wc-tl-dot"></span>${i < list.length - 1 ? '<span class="wc-tl-line"></span>' : ''}</div>
+      <div class="wc-tl-body">
+        <div class="wc-tl-top">
+          <b class="wc-tl-name">${esc(f.approver || f.node_name || '-')}</b>
+          <span class="wc-tl-role">${esc(f.node_name || '审批节点')}</span>
+          <span class="wc-tl-status">${esc(stLabel)}</span>
+        </div>
+        ${sub ? `<div class="wc-tl-sub">${esc(sub)}</div>` : ''}
       </div>
     </div>`;
   }).join('')}</div>`;
@@ -691,7 +760,7 @@ function renderFlowHtml(flow) {
 function renderNativeDetail(d) {
   const m = buildNativeFormModel(d);
   const rowsHtml = m.rows.map(r => {
-    const isAmtRow = r.label === '费用金额' || r.label === '金额';
+    const isAmtRow = r.label === '费用金额' || r.label === '付款金额' || r.label === '金额';
     const tag = isAmtRow ? amountInlineTagHtml(d) : '';
     return `<div class="wc-frow"><div class="wc-flabel">${esc(r.label)}</div><div class="wc-fval"><div class="wc-fval-main">${esc(r.value)}${tag}</div>${r.sub ? `<div class="wc-fval-sub">${esc(r.sub)}</div>` : ''}</div></div>`;
   }).join('');
@@ -763,8 +832,8 @@ function renderAmountAuditBlock(d) {
   const r = list.find(x => !isReviewOpen(x)) || list[0];
   const comp = r.comparison || {};
   const formAmt = parseNum(comp.form_amount ?? comp.budget_amount ?? comp.approval_amount ?? d.approval.amount);
-  const otherAmt = parseNum(comp.receipt_sum ?? comp.quote_amount ?? comp.payment_amount);
-  const otherLabel = comp.receipt_sum !== undefined ? '票据价税合计' : (comp.quote_amount !== undefined ? '报价金额' : (comp.payment_amount !== undefined ? '附件付款金额' : '票据合计'));
+  const otherAmt = parseNum(comp.receipt_sum ?? comp.quote_amount ?? comp.payment_amount ?? comp.list_total);
+  const otherLabel = comp.receipt_sum !== undefined ? '票据价税合计' : (comp.quote_amount !== undefined ? '报价金额' : (comp.payment_amount !== undefined ? '附件付款金额' : (comp.list_total !== undefined ? '费用清单合计' : '票据合计')));
   const formLabel = comp.budget_amount !== undefined ? '采购预算' : '申请金额';
   const diffNum = parseNum(comp.diff);
   const diffAbs = diffNum !== null ? Math.abs(diffNum) : (formAmt !== null && otherAmt !== null ? Math.abs(formAmt - otherAmt) : null);
@@ -791,8 +860,10 @@ function renderAmountAuditBlock(d) {
       ${it.invoice_no ? `<span class="amt-ticket-no">${esc(it.invoice_no)}</span>` : ''}
       <b>¥${fmtAmt(it.amount)}</b>
     </div>`).join('');
+    const hasBasisLabel = cItems.some(it => it.basis_label);
+    const detailTitle = hasBasisLabel ? '核对依据明细' : '票据明细';
     parts.push(`<details class="amt-tickets">
-      <summary>票据明细（共 ${cItems.length} 张，合计 ¥${fmtAmt((otherAmt ?? 0).toFixed(2))}）${comp.missing_amount_invoice_count > 0 ? ` · 另有 ${comp.missing_amount_invoice_count} 份未识别金额` : ''}<span class="amt-tickets-hint">点击展开全部</span></summary>
+      <summary>${detailTitle}（共 ${cItems.length} ${hasBasisLabel ? '项' : '张'}，合计 ¥${fmtAmt((otherAmt ?? 0).toFixed(2))}）${comp.missing_amount_invoice_count > 0 ? ` · 另有 ${comp.missing_amount_invoice_count} 份未识别金额` : ''}<span class="amt-tickets-hint">点击展开全部</span></summary>
       <div class="amt-tickets-list">${listHtml}</div>
     </details>`);
   } else if (level !== 'pass' && (comp.missing_amount_invoice_count > 0 || otherAmt === null)) {
@@ -1400,31 +1471,166 @@ async function submitLocalImport(ev) {
 }
 
 // ---------------- 运行记录与说明 ----------------
+const RUN_ACTIVE_STATUSES = ['RUNNING', 'CREATED', 'PROCESSING', 'CONNECTING', 'DISCOVERING'];
+const fmtRunDur = (sec) => {
+  if (sec === null || sec === undefined) return '—';
+  const s = Number(sec) || 0;
+  return s >= 60 ? `${Math.floor(s / 60)}分${s % 60}秒` : `${s}秒`;
+};
+const fmtRunTime = (iso) => (iso || '').replace('T', ' ').slice(5, 19);
+const fmtClock = (iso) => (iso || '').replace('T', ' ').slice(11, 19) || '--:--:--';
+
+function runStatusBadgeHtml(status) {
+  const cls = status === 'COMPLETED' ? 'badge-ok' : (status === 'FAILED' ? 'badge-danger' : (status === 'PARTIAL' ? 'badge-warn' : (RUN_ACTIVE_STATUSES.includes(status) ? 'badge-info' : 'badge-gray')));
+  return `<span class="badge ${cls}">${esc(ST_LABEL(status))}</span>`;
+}
+
+function scheduleRunsAutoRefresh() {
+  clearTimeout(window.__runsTimer);
+  window.__runsTimer = null;
+  if (state.page !== 'runs') return;
+  if ((state.runs || []).some(r => RUN_ACTIVE_STATUSES.includes(r.status))) {
+    window.__runsTimer = setTimeout(() => { if (state.page === 'runs') loadRuns().catch(() => {}); }, 3000);
+  }
+}
+
 async function loadRuns() {
   const data = await api('/api/runs');
   state.runs = data.runs || [];
+  if (state.runs.length) {
+    if (!state.execRunId || !state.runs.some(r => r.run_id === state.execRunId)) state.execRunId = state.runs[0].run_id;
+  } else {
+    state.execRunId = '';
+  }
   renderRunsTable();
+  if (state.execRunId) await showRunExecution(state.execRunId, true);
+  else { const box = document.getElementById('runExecCard'); if (box) box.innerHTML = ''; }
+  scheduleRunsAutoRefresh();
 }
 
 function renderRunsTable() {
   const tbody = document.getElementById('runsTableBody');
   if (!tbody) return;
   tbody.innerHTML = (state.runs || []).map(r => {
-    const s = r.summary || {};
-    const note = r.error_message || (s.mismatch_or_missing_findings !== undefined ? `异常/缺失 ${s.mismatch_or_missing_findings} · 待复核 ${s.review_findings}` : '执行中');
-    return `<tr>
-      <td class="mono">${esc(r.run_id)}</td>
-      <td>${r.source_adapter === 'local_import' ? '本地材料导入' : ((r.source_adapter === 'wecom_win_live' || r.source_adapter === 'wecom_mac_live') ? '真实企业微信' : '模拟企业微信')}</td>
-      <td><span class="badge ${r.status === 'COMPLETED' ? 'badge-ok' : (r.status === 'PARTIAL' ? 'badge-warn' : 'badge-info')}">${ST_LABEL(r.status)}</span></td>
-      <td class="small">${esc((r.started_at || '').replace('T', ' ').slice(0, 19))}</td>
-      <td class="small">${esc((r.ended_at || '').replace('T', ' ').slice(0, 19)) || '-'}</td>
-      <td class="small muted">${esc(note)}</td>
+    const srcLabel = r.is_fetch ? '手动点击抓取' : (r.source_adapter === 'local_import' ? '本地材料导入' : ((r.source_adapter === 'wecom_win_live' || r.source_adapter === 'wecom_mac_live') ? '真实企业微信' : '模拟批次'));
+    const sel = state.execRunId === r.run_id;
+    return `<tr style="${sel ? 'background:#eef5ff' : ''}">
+      <td class="mono small" title="${esc(r.run_id)}">${esc(r.run_id)}</td>
+      <td class="small">${esc(srcLabel)}</td>
+      <td>${runStatusBadgeHtml(r.status)}</td>
+      <td class="small" title="结束时间：${esc((r.ended_at || '').replace('T', ' ').slice(0, 19) || '-')}">${esc(fmtRunTime(r.started_at))}</td>
+      <td class="small">${esc(fmtRunDur(r.duration_sec))}</td>
+      <td class="small" style="max-width:360px">${esc(r.note || '-')}</td>
       <td style="white-space:nowrap">
-        <button class="btn btn-sm btn-outline" onclick="viewRun('${r.run_id}')">查看</button>
+        <button class="btn btn-sm ${sel ? 'btn-primary' : 'btn-outline'}" onclick="showRunExecution('${r.run_id}').catch(e=>toast(e.message))">过程详情</button>
+        ${(!r.is_fetch || (r.summary && r.summary.new_collected > 0)) ? `<button class="btn btn-sm btn-outline" onclick="viewRun('${r.run_id}')">工作台</button>` : ''}
         ${r.resumable ? `<button class="btn btn-sm btn-secondary" onclick="resumeRunById('${r.run_id}')">续跑</button>` : ''}
-        <button class="btn btn-sm btn-outline" onclick="window.open('/api/report?run_id=${encodeURIComponent(r.run_id)}')">Excel</button>
+        ${r.has_report ? `<button class="btn btn-sm btn-outline" onclick="window.open('/api/report?run_id=${encodeURIComponent(r.run_id)}')">Excel</button>` : ''}
       </td></tr>`;
-  }).join('') || '<tr><td colspan="7" class="muted">暂无运行记录</td></tr>';
+  }).join('') || '<tr><td colspan="7" class="muted">暂无运行记录（点击工作台「开始抓取」即会生成第一条执行记录）</td></tr>';
+}
+
+async function showRunExecution(runId, silent = false) {
+  if (!runId) return;
+  state.execRunId = runId;
+  const box = document.getElementById('runExecCard');
+  if (!box) return;
+  const oldTl = document.getElementById('execTimelineBox');
+  const prevScroll = silent && oldTl ? oldTl.scrollTop : 0;
+  const stepsEl = document.getElementById('execStepsDetails');
+  const stepsOpen = !!(stepsEl && stepsEl.open);
+  const d = await api('/api/runs/' + encodeURIComponent(runId) + '/execution');
+  if (state.execRunId !== runId) return;
+  renderRunsTable();
+  const r = d.run || {};
+  const s = r.summary || {};
+  const events = d.events || [];
+  const items = d.items || [];
+  const steps = d.steps || [];
+  const EV_TAG = { FETCH_CLICK: '触发', FETCH_START: '启动', FETCH_PROGRESS: '采集过程', FETCH_DONE: '完成', FETCH_FAIL: '失败', MANUAL_REVIEW: '人工复核' };
+  const AM_LABEL = { PASS: ['金额一致', 'badge-ok'], MISMATCH: ['金额不一致', 'badge-danger'], REVIEW: ['待核对', 'badge-warn'], NOT_APPLICABLE: ['金额不适用', 'badge-gray'] };
+  const chip = (label, val) => val === undefined || val === null ? '' : `<span style="background:#f1f5f9;border-radius:6px;padding:4px 10px;font-size:12.5px">${esc(label)}：<b>${esc(val)}</b></span>`;
+  const timelineHtml = events.length ? events.map(e => {
+    const color = e.level === 'ERROR' ? 'color:var(--danger)' : (e.level === 'WARN' ? 'color:#b45309' : '');
+    return `<div style="display:flex;gap:8px;align-items:flex-start;padding:3px 0;border-bottom:1px dashed #eef2f6;${color}">
+      <span class="mono muted" style="white-space:nowrap;font-size:12px">${esc(fmtClock(e.time))}</span>
+      <span style="white-space:nowrap;font-size:11.5px;background:#e2e8f0;border-radius:4px;padding:0 5px;color:#334155">${esc(EV_TAG[e.event_type] || '核验/流水线')}</span>
+      <span style="flex:1;line-height:1.45">${esc(e.message)}</span>
+    </div>`;
+  }).join('') : '<div class="muted small">暂无过程日志</div>';
+
+  const itemsHtml = items.length ? `<table class="table" style="margin-top:6px">
+    <thead><tr><th>审批编号</th><th>类型</th><th>申请人</th><th>申请金额</th><th>附件原件</th><th>金额核对</th><th>操作</th></tr></thead>
+    <tbody>${items.map(it => {
+      const am = AM_LABEL[it.amount_status] || ['未核对', 'badge-gray'];
+      return `<tr>
+        <td class="mono small">${esc(it.external_approval_id)}</td>
+        <td class="small">${esc(it.approval_type || '')}</td>
+        <td class="small">${esc(it.applicant || '')}</td>
+        <td class="small">¥${esc(it.amount || '0')}</td>
+        <td class="small">${it.att_verified}/${it.att_total}</td>
+        <td><span class="badge ${am[1]}">${am[0]}</span></td>
+        <td><button class="btn btn-sm btn-outline" onclick="openRunItemApproval('${esc(r.run_id)}','${esc(it.id)}')">查看单据</button></td>
+      </tr>`;
+    }).join('')}</tbody></table>` : `<div class="muted small" style="margin-top:6px">${r.is_fetch ? '本次没有新入库单据（增量查重后无新增，或尚未进入采集阶段）。' : '该批次未关联单据。'}</div>`;
+
+  box.innerHTML = `<div class="card" style="border-color:#c9dcfb">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px">
+      <div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <b style="font-size:15.5px">执行过程详情</b>
+          ${runStatusBadgeHtml(r.status)}
+          <span class="mono small muted">${esc(r.run_id)}</span>
+        </div>
+        <div class="small muted" style="margin-top:5px">开始：${esc((r.started_at || '').replace('T', ' ').slice(0, 19))}　结束：${esc((r.ended_at || '').replace('T', ' ').slice(0, 19) || (RUN_ACTIVE_STATUSES.includes(r.status) ? '进行中…' : '-'))}　总耗时：${esc(fmtRunDur(r.duration_sec))}</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        ${r.has_report ? `<button class="btn btn-sm btn-outline" onclick="window.open('/api/report?run_id=${encodeURIComponent(r.run_id)}')">下载 Excel 报告</button>` : ''}
+        ${(items.length || r.has_report) ? `<button class="btn btn-sm btn-outline" onclick="viewRun('${r.run_id}')">在工作台打开本批</button>` : ''}
+      </div>
+    </div>
+    ${r.error_message ? `<div style="margin-top:10px;padding:8px 12px;border-radius:6px;background:#fef2f2;color:var(--danger);font-size:13px">未完成原因：${esc(r.error_message)}</div>` : ''}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+      ${chip('触发方式', r.is_fetch ? '手动点击「开始抓取」' : (r.trigger || '手动'))}
+      ${s.max_cards !== undefined ? chip('单次新采上限', s.max_cards + ' 张') : ''}
+      ${s.official_pending_total ? chip('官方待办总数', s.official_pending_total + ' 张') : ''}
+      ${s.seen_pending_count !== undefined ? chip('本次检查待办', s.seen_pending_count + ' 张') : ''}
+      ${s.new_collected !== undefined ? chip('新采集入库', s.new_collected + ' 张') : ''}
+      ${s.skipped_non_pending ? chip('跳过非审批中', s.skipped_non_pending + ' 张') : ''}
+      ${s.synced_status_count ? chip('同步完结状态', s.synced_status_count + ' 张') : ''}
+      ${s.inactive_marked ? chip('归档完结旧单', s.inactive_marked + ' 张') : ''}
+      ${s.review_findings !== undefined ? chip('核验待复核项', s.review_findings) : ''}
+      ${s.mismatch_or_missing_findings !== undefined ? chip('异常/缺失项', s.mismatch_or_missing_findings) : ''}
+    </div>
+    <div style="margin-top:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <b style="font-size:13.5px">完整执行过程（按时间顺序，共 ${events.length} 条）</b>
+        ${RUN_ACTIVE_STATUSES.includes(r.status) ? '<span class="small" style="color:var(--info)">● 正在实时记录，每 3 秒自动刷新</span>' : ''}
+      </div>
+      <div id="execTimelineBox" style="max-height:330px;overflow:auto;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:12.5px">${timelineHtml}</div>
+    </div>
+    <div style="margin-top:14px">
+      <b style="font-size:13.5px">本次入库/关联单据（共 ${items.length} 张）</b>
+      ${itemsHtml}
+    </div>
+    ${steps.length ? `<details id="execStepsDetails" ${stepsOpen ? 'open' : ''} style="margin-top:12px">
+      <summary style="cursor:pointer;font-size:12.5px;color:#475569">查看内部核验流水线步骤明细（${steps.length} 条）</summary>
+      <table class="table" style="margin-top:6px;font-size:12px">
+        <thead><tr><th>步骤</th><th>状态</th><th>开始</th><th>结束</th><th>说明</th></tr></thead>
+        <tbody>${steps.map(st => `<tr><td class="mono">${esc(st.step_name)}</td><td>${esc(st.status)}</td><td>${esc(fmtClock(st.started_at))}</td><td>${esc(fmtClock(st.ended_at))}</td><td class="small muted">${esc(st.error_message || '')}</td></tr>`).join('')}</tbody>
+      </table>
+    </details>` : ''}
+  </div>`;
+  const tl = document.getElementById('execTimelineBox');
+  if (tl) tl.scrollTop = silent ? prevScroll : tl.scrollHeight;
+}
+
+async function openRunItemApproval(runId, pk) {
+  state.runId = runId;
+  state.selectedApprovalId = pk;
+  switchPage('workbench');
+  await loadRunsSelect(runId);
+  await selectApproval(pk);
 }
 
 async function viewRun(runId) {

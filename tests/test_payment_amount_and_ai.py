@@ -20,6 +20,7 @@ from persistence.db import (
     Attachment,
     AuditResult,
     ExtractedDocument,
+    ExtractedField,
     FileNode,
     get_session_factory,
 )
@@ -87,6 +88,38 @@ def test_payment_amount_fallback_match_and_mismatch(tmp_path):
     S4, ap4 = _make_ctx_db(tmp_path / "self_only", ["申请人 张三 备注 无"])
     st4, _ = _run_amount_status(S4, cfg, ap4)
     assert st4 == "REVIEW"
+
+
+def test_payment_request_with_invoices_uses_invoice_total_sum(tmp_path):
+    """付款申请附件含发票时，应按去重后的 invoice_total 汇总核对，而不是去找报价单 quote_total。"""
+    S = get_session_factory(tmp_path / "pay_inv.db")
+    amounts = [("INV001", "66.40"), ("INV002", "40.00"), ("INV003", "880.00")]
+    with S() as s:
+        ap = Approval(
+            id="ap_pay_inv", source_app="wecom_win", external_approval_id="202612300099",
+            run_id="run_test", approval_type="付款申请", applicant="康玉伟", department="测试部",
+            amount="986.40", status="审批中", pipeline_status="AUDIT_DONE",
+        )
+        s.add(ap)
+        s.flush()
+        for i, (no, amt) in enumerate(amounts):
+            aid, fid, did = f"att_inv_{i}", f"fn_inv_{i}", f"doc_inv_{i}"
+            s.add(Attachment(id=aid, approval_id=ap.id, source_name=f"发票{i}.jpg", storage_path=str(tmp_path / f"{fid}.jpg"), download_status="VERIFIED", detected_type="jpg"))
+            s.flush()
+            s.add(FileNode(id=fid, root_attachment_id=aid, approval_id=ap.id, relative_path=f"发票{i}.jpg", format="jpg", storage_path=str(tmp_path / f"{fid}.jpg"), extract_status="OK"))
+            s.flush()
+            s.add(ExtractedDocument(id=did, file_node_id=fid, approval_id=ap.id, parser_id="ocr", full_text=f"价税合计 {amt}"))
+            s.add(ExtractedField(document_id=did, file_node_id=fid, approval_id=ap.id, field_name="invoice_no", raw_value=no, normalized_value=no, confidence=0.99))
+            s.add(ExtractedField(document_id=did, file_node_id=fid, approval_id=ap.id, field_name="invoice_total", raw_value=amt, normalized_value=amt, confidence=0.99))
+        s.commit()
+    cfg = load_config()
+    run_audit_for_approval(S, "ap_pay_inv", cfg)
+    with S() as s:
+        row = s.scalars(select(AuditResult).where(AuditResult.approval_id == "ap_pay_inv", AuditResult.rule_id == "AMOUNT_MATCH")).one()
+        comp = json.loads(row.comparison_json)
+        assert row.status == "PASS"
+        assert comp["receipt_sum"] == "986.40"
+        assert len(comp["receipt_items"]) == 3
 
 
 def test_ai_disabled_path_and_payload_budget():

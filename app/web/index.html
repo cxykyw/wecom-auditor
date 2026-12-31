@@ -214,36 +214,32 @@
       <div class="runs-layout">
         <div class="card">
           <div class="card-title-row">
-            <h2>批次运行记录</h2>
+            <h2>抓取与执行记录</h2>
             <div style="display:flex;gap:8px">
               <button class="btn btn-outline btn-sm" onclick="loadRuns()">刷新</button>
               <button class="btn btn-sm btn-outline" style="color:var(--danger);border-color:#f5c2be" onclick="openCleanupModal()">清理数据…</button>
             </div>
           </div>
+          <div class="small muted" style="margin:-4px 0 10px">每点击一次「开始抓取」计为一次执行记录（含无新单或中途失败的情况）；点击「过程详情」查看完整执行过程。</div>
           <table class="table">
-            <thead><tr><th>批次编号</th><th>来源</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>说明</th><th>操作</th></tr></thead>
+            <thead><tr><th>执行编号</th><th>触发来源</th><th>状态</th><th>开始时间</th><th>耗时</th><th>执行摘要</th><th>操作</th></tr></thead>
             <tbody id="runsTableBody"></tbody>
           </table>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
+        <div id="runExecCard"></div>
+
+        <details class="card" style="padding:10px 16px">
+          <summary style="cursor:pointer;font-weight:600;color:#475569">运行环境自检（RapidOCR / Poppler / 客户端 / 数据目录，点击展开）</summary>
+          <div style="margin-top:12px">
             <h3 id="doctorTitle">Mac 运行环境自检</h3>
             <div id="doctorInfo" class="doctor-list">加载中…</div>
           </div>
-          <div class="card">
-            <h3>架构边界与下一步</h3>
-            <div class="muted boundary-text">
-              <p><b id="boundaryTitle">Mac 端真实企业微信如何接入？</b></p>
-              <p id="boundaryDesc">当前已通过 macOS 辅助功能控件树（AX 原文）+ 详情窗口「导出 PDF」干净文本层 + 附件行原生「下载」按钮读取真实企业微信审批单（只读，不点击同意/驳回）。因 Mac 控件树与 Windows UIA 存在差异，正式大规模 RPA 驱动仍以说明书 V2.0 的 Windows 11 实机控件树验收为准。</p>
-              <p><b>本次 MVP 已经实现的架构资产（可直接复用到 Windows）：</b></p>
-              <p>DesktopDriver 与 ApprovalApplicationAdapter 双层接口、ApprovalSnapshot 等领域契约、SQLite WAL 两级状态机与检查点、下载哈希原子归档、安全 ZIP 递归、Document IR、6 类版本化规则、人工复核闭环与 Excel 报告。</p>
-            </div>
-          </div>
-        </div>
+        </details>
 
-        <div class="card">
-          <h3>内置核验规则（配置：config/rules.yaml）</h3>
+        <details class="card" style="padding:10px 16px">
+          <summary style="cursor:pointer;font-weight:600;color:#475569">内置核验规则说明（config/rules.yaml，点击展开）</summary>
+          <div style="margin-top:12px">
           <table class="table">
             <thead><tr><th>规则编号</th><th>核验内容</th><th>典型结论</th></tr></thead>
             <tbody>
@@ -255,7 +251,8 @@
               <tr><td><code>FILE_SECURITY</code></td><td>扩展名伪装隔离、Zip Slip/加密/超配额拦截、不支持格式与脚本登记</td><td>PASS / REVIEW</td></tr>
             </tbody>
           </table>
-        </div>
+          </div>
+        </details>
       </div>
     </section>
   </main>

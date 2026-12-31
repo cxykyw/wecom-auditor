@@ -124,6 +124,46 @@ def test_parse_windows_detail_purchase():
     assert p["flow"] and p["flow"][0]["node_name"] == "审批人"
 
 
+def test_parse_windows_detail_webview_ocr_merged_lines():
+    """WebView2 OCR 模式下：附件与大小同一行、审批流程「角色·状态 + 人名·时间」混排、部门名含采购不误判类型。"""
+    from adapters.wecom_win.live_collector import parse_flow_from_text
+
+    nodes = [
+        {"ct": 50020, "name": "李梦圆19128803356", "rect": [74, 45, 210, 66]},
+        {"ct": 50020, "name": "的付款", "rect": [210, 45, 260, 66]},
+        {"ct": 50020, "name": "申请单", "rect": [260, 45, 320, 66]},
+        {"ct": 50020, "name": "审批中", "rect": [330, 45, 370, 66]},
+        {"ct": 50020, "name": "审批编号", "rect": [74, 100, 130, 120]},
+        {"ct": 50020, "name": "202612300021", "rect": [150, 100, 260, 120]},
+        {"ct": 50020, "name": "所在部门", "rect": [74, 140, 130, 160]},
+        {"ct": 50020, "name": "采购订单组", "rect": [150, 140, 250, 160]},
+        {"ct": 50020, "name": "付款金额", "rect": [74, 220, 130, 240]},
+        {"ct": 50020, "name": "187.5元", "rect": [150, 220, 220, 240]},
+        {"ct": 50020, "name": "附件（收款 1787619509939.jpg 72.11KB", "rect": [74, 300, 360, 320]},
+        {"ct": 50020, "name": "发票明细 EB_财务_费用单表(uf_expenses)(36).xlsx 1.51MB", "rect": [74, 340, 470, 360]},
+        {"ct": 50020, "name": "审批流程", "rect": [74, 400, 130, 420]},
+        {"ct": 50020, "name": "直接部门负责人·已同意", "rect": [100, 430, 260, 450]},
+        {"ct": 50020, "name": "程欣 已同意·12/30 17:12", "rect": [130, 460, 320, 480]},
+        {"ct": 50020, "name": "审批人·审批中或签", "rect": [100, 490, 260, 510]},
+        {"ct": 50020, "name": "左婷", "rect": [130, 520, 180, 540]},
+        {"ct": 50020, "name": "请填写审批意见", "rect": [74, 580, 200, 600]},
+    ]
+    p = parse_windows_detail(nodes, "")
+    # 部门「采购订单组」不应把付款申请单误判为「采购申请」
+    assert p["approval_type"] == "付款申请"
+    names = [d["name"] for d in p["declared_attachments"]]
+    assert "1787619509939.jpg" in names
+    assert any("uf_expenses" in n and n.endswith(".xlsx") for n in names)
+    assert [(f["approver"], f["status"], f["acted_at"]) for f in p["flow"]] == [
+        ("程欣", "已同意", "12/30 17:12"),
+        ("左婷", "审批中", ""),
+    ]
+
+    # 备注区（评论区）不应混进抄送人
+    tail = parse_flow_from_text("审批流程\n抄送人\n任汉青\n备注 (1)\n李梦圆 12/30 17:34\n请填写审批意见")
+    assert [(f["node_name"], f["approver"]) for f in tail] == [("抄送人", "任汉青")]
+
+
 def test_build_catalog_entry_contract(tmp_path):
     p = parse_windows_detail(SAMPLE_B_NODES, "")
     shot = tmp_path / "shot.png"

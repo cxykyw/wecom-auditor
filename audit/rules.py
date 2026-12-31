@@ -86,12 +86,14 @@ _PAYMENT_AMOUNT_RE = re.compile(r"付款金额(?:\s*[（(]\s*元\s*[）)])?\s*[:
 def find_payment_amount_candidates(ctx: AuditContext) -> list[tuple[Decimal, list[dict]]]:
     """从附件解析全文中提取明确的「付款金额」候选，返回 (去重金额, 证据列表)。
 
-    排除本单官方导出表单自身的「费用金额」，避免表单与表单自我比对。
+    排除官方导出表单与审批窗口分段截图等留档材料，避免表单与自身截图自我比对。
     """
     grouped: dict[Decimal, list[dict]] = {}
     for doc in ctx.docs:
+        if doc.id in ctx.archive_doc_ids:
+            continue
         n = ctx.node_map.get(doc.file_node_id)
-        if not n or not doc.full_text or "官方导出审批单" in n.relative_path:
+        if not n or not doc.full_text or ctx.is_archive_label(n.relative_path):
             continue
         for m in _PAYMENT_AMOUNT_RE.finditer(doc.full_text):
             val = parse_money(m.group(1).replace(",", ""))
@@ -109,6 +111,31 @@ def find_payment_amount_candidates(ctx: AuditContext) -> list[tuple[Decimal, lis
                 }
             )
     return sorted(grouped.items(), key=lambda kv: kv[0])
+
+
+def _doc_basis_item(ctx: AuditContext, doc_id: str, amount: Decimal, label: str) -> dict:
+    doc = next((d for d in ctx.docs if d.id == doc_id), None)
+    node = ctx.node_map.get(doc.file_node_id) if doc else None
+    rel = node.relative_path if node else ""
+    fname = (rel.split("!/")[-1].replace("\\", "/").split("/")[-1] if rel else "") or doc_id
+    return {"name": fname, "amount": fmt_money(amount), "invoice_no": "", "basis_label": label}
+
+
+def _sheet_total_items(ctx: AuditContext, exclude_file_node_id: str = "") -> list[dict]:
+    """Excel 清单/明细表非 SUM 公式合计（如表头为「金额」列的手写合计 187.5）兜底取 table_sum。"""
+    items = []
+    for f in ctx.by_name.get("table_sum", []):
+        if f.file_node_id == exclude_file_node_id:
+            continue
+        val = parse_money(f.normalized_value)
+        if val is None or val <= 0:
+            continue
+        doc = next((d for d in ctx.docs if d.id == f.document_id), None)
+        node = ctx.node_map.get(doc.file_node_id) if doc else None
+        rel = node.relative_path if node else ""
+        fname = (rel.split("!/")[-1].replace("\\", "/").split("/")[-1] if rel else "") or f.document_id
+        items.append({"name": fname, "amount": fmt_money(val), "invoice_no": "", "basis_label": "费用清单合计"})
+    return items
 
 
 class AttachmentRequiredRule:
@@ -175,7 +202,7 @@ class AmountMatchRule:
 
         # ctx.by_name 已排除官方导出表单与审批详情截图（留档材料只展示、不参与票据计算）
         inv_fields = ctx.by_name.get("invoice_total", [])
-        if kind == "费用报销":
+        if kind == "费用报销" or (kind == "付款申请" and inv_fields):
             # 1) 同一发票号码只计一次；无发票号的票据按文件 SHA-256 / 文档去重，避免同一张票重复加总
             by_doc_no = {}
             for f in inv_fields:
@@ -258,14 +285,39 @@ class AmountMatchRule:
                 return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 超出可识别票据合计 ¥{fmt_money(supported)}，差额 ¥{fmt_money(diff)}", comp, ev)]
             return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 小于票据合计 ¥{fmt_money(supported)}，可能属于部分报销，请确认口径", comp, ev)]
 
-        if kind == "采购申请":
+        if kind in ("采购申请", "付款申请"):
             quotes = ctx.by_name.get("quote_total", [])
             if not quotes:
+                # 先查费用清单 Excel 的金额合计（如「金额」列合计 187.5），再退回附件付款单上的「付款金额」
+                sheet_items = _sheet_total_items(ctx)
+                if sheet_items:
+                    if len(sheet_items) == 1:
+                        comp_items = [sheet_items[0]]
+                        only_val = Decimal(comp_items[0]["amount"])
+                        diff = (form_amt - only_val).quantize(Decimal("0.01"))
+                        comp = {
+                            "form_amount": fmt_money(form_amt),
+                            "list_total": comp_items[0]["amount"],
+                            "diff": fmt_money(diff),
+                            "tolerance": str(tol),
+                            "receipt_items": comp_items,
+                        }
+                        if abs(diff) <= tol:
+                            return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与费用清单合计 ¥{comp_items[0]['amount']} 一致", comp)]
+                        if diff > tol:
+                            return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 高于费用清单合计 ¥{comp_items[0]['amount']}，差额 ¥{fmt_money(diff)}", comp)]
+                        return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 低于费用清单合计 ¥{comp_items[0]['amount']}，差额 ¥{fmt_money(abs(diff))}，请确认是否为部分申请", comp)]
                 pay_cands = find_payment_amount_candidates(ctx)
                 if len(pay_cands) == 1:
                     pay_amt, ev = pay_cands[0]
                     diff = (form_amt - pay_amt).quantize(Decimal("0.01"))
-                    comp = {"form_amount": fmt_money(form_amt), "payment_amount": fmt_money(pay_amt), "diff": fmt_money(diff), "tolerance": str(tol)}
+                    pay_items = []
+                    for e in ev:
+                        rel = str(e.get("source_locator") or "").split(" · ")[0]
+                        fname = rel.split("/")[-1].split("\\")[-1] or e.get("document_id", "")
+                        if not any(x["name"] == fname for x in pay_items):
+                            pay_items.append({"name": fname, "amount": fmt_money(pay_amt), "invoice_no": "", "basis_label": "附件付款金额"})
+                    comp = {"form_amount": fmt_money(form_amt), "payment_amount": fmt_money(pay_amt), "diff": fmt_money(diff), "tolerance": str(tol), "receipt_items": pay_items}
                     if abs(diff) <= tol:
                         return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与附件付款单「付款金额」¥{fmt_money(pay_amt)} 一致（附件非报价单，按付款金额交叉核对）", comp, ev)]
                     if diff > tol:
@@ -279,7 +331,13 @@ class AmountMatchRule:
             best_f = max(quotes, key=lambda f: parse_money(f.normalized_value) or Decimal(0))
             max_quote = parse_money(best_f.normalized_value) or Decimal(0)
             diff = (max_quote - form_amt).quantize(Decimal("0.01"))
-            comp = {"budget_amount": fmt_money(form_amt), "quote_amount": fmt_money(max_quote), "diff": fmt_money(diff), "tolerance": str(tol)}
+            comp = {
+                "budget_amount": fmt_money(form_amt),
+                "quote_amount": fmt_money(max_quote),
+                "diff": fmt_money(diff),
+                "tolerance": str(tol),
+                "receipt_items": [_doc_basis_item(ctx, best_f.document_id, max_quote, "报价金额")],
+            }
             ev = ctx.evidence_from_fields([best_f])
             if diff <= tol:
                 return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"采购预算 ¥{fmt_money(form_amt)} 可覆盖报价金额 ¥{fmt_money(max_quote)}", comp, ev)]

@@ -29,6 +29,7 @@ import re
 import shutil
 import sys
 import time
+import uuid
 from ctypes import wintypes
 from pathlib import Path
 
@@ -51,13 +52,18 @@ LABELS = {
 
 STATUS_WORDS = ("审批中", "已通过", "已同意", "已驳回", "已撤回", "已完成", "已撤销")
 DONE_STATUSES = ("已通过", "已同意", "已驳回", "已撤回", "已完成", "已撤销")
-FLOW_ROLES = ("审批人", "办理人", "抄送人", "发起人", "申请人", "提交人", "审批节点")
+FLOW_ROLES = (
+    "审批人", "办理人", "抄送人", "发起人", "申请人", "提交人", "审批节点",
+    "直接部门负责人", "部门负责人", "上级审批人", "直属上级", "负责人", "财务审批人", "指定成员",
+)
 FLOW_STATUS = {
     "审批中", "已同意", "已通过", "已驳回", "已撤回", "已办理",
-    "待办理", "未开始", "已抄送", "同意", "驳回", "已完成",
+    "待办理", "未开始", "已抄送", "同意", "驳回", "已完成", "审批中或签",
 }
 FLOW_END_MARKERS = ("添加备注", "请填写审批意见", "请填写备注")
 ATT_EXT_RE = re.compile(r"\.(pdf|xlsx?|docx?|csv|txt|zip|rar|7z|png|jpe?g|pptx?)$", re.IGNORECASE)
+# OCR 模式下文件名与大小常被识别到同一行：「附件（收款 1787619509939.jpg 72.11KB」
+OCR_ATT_TOKEN_RE = re.compile(r"([^\s·]+?\.(?:pdf|xlsx?|docx?|csv|txt|zip|rar|7z|png|jpe?g|pptx?))(?:\s+([0-9.]+\s*(?:B|KB|MB|GB)))?", re.IGNORECASE)
 SIZE_TOKEN_RE = re.compile(r"^[0-9.]+\s*(?:B|KB|MB|GB)$", re.IGNORECASE)
 SAFE_CACHE_EXTS = {".pdf", ".xlsx", ".xls", ".docx", ".csv", ".txt", ".zip", ".png", ".jpg", ".jpeg", ".pptx"}
 
@@ -252,6 +258,174 @@ def _has_rect(r: list[int] | tuple[int, ...]) -> bool:
     return len(r) == 4 and (r[2] - r[0]) > 3 and (r[3] - r[1]) > 3
 
 
+_ROLE_NAMES = (
+    "直接部门负责人", "部门负责人", "上级审批人", "直属上级", "财务审批人",
+    "审批人", "办理人", "抄送人", "发起人", "申请人", "提交人", "负责人", "审批节点",
+)
+
+
+def parse_flow_lines(lines: list[str]) -> list[dict]:
+    """把企微「审批流程」下方的文本行解析为逐人时间线节点。
+
+    兼容两种形态：
+    - CEF UIA 分行：`审批人` / `·` / `审批中` / `康玉伟`
+    - WebView2 OCR 行：`直接部门负责人·已同意` / `程欣 已同意·12/30 17:12` / `左婷`
+    """
+    groups: list[dict] = []
+    cur: dict | None = None
+
+    def ensure_group() -> dict:
+        nonlocal cur
+        if cur is None:
+            cur = {"role": "审批节点", "header_status": "", "people": []}
+            groups.append(cur)
+        return cur
+
+    started = False
+    for raw in lines:
+        s = re.sub(r"\s+", " ", str(raw or "").replace("•", "·")).strip()
+        if not s:
+            continue
+        if not started:
+            if s == "审批流程":
+                started = True
+            # 允许直接传流程区行列表（首行就是角色）
+            elif not (s.startswith(tuple(_ROLE_NAMES))):
+                continue
+            else:
+                started = True
+        if s == "审批流程":
+            continue
+        if any(m in s for m in FLOW_END_MARKERS) or re.match(r"^备注\s*[（(]\d+[）)]$", s) or s in ("备注", "更多", "驳回", "添加备注...", "添加备注…", "请填写审批意见"):
+            break
+        if s in ("·", "或签", "会签", "查看详情"):
+            if s in ("或签", "会签") and cur is not None and cur["header_status"] == "审批中":
+                cur["mode"] = s
+            continue
+
+        # 1) 角色标题行：如「直接部门负责人·已同意」「审批人·审批中或签」或单独的「抄送人」
+        role_m = re.match(r"^(" + "|".join(_ROLE_NAMES) + r")(?:\s*·\s*(.*))?$", s)
+        if role_m and (role_m.group(2) is None or len(role_m.group(2)) <= 12):
+            cur = {"role": role_m.group(1), "header_status": (role_m.group(2) or "").strip(), "mode": "", "people": []}
+            cur["header_status"] = cur["header_status"].replace("或益", "或签")
+            if cur["header_status"].endswith("或签"):
+                cur["header_status"] = cur["header_status"][:-2]
+                cur["mode"] = "或签"
+            elif cur["header_status"].endswith("会签"):
+                cur["header_status"] = cur["header_status"][:-2]
+                cur["mode"] = "会签"
+            groups.append(cur)
+            continue
+
+        g = ensure_group()
+        # 2) 状态词行（可能带时间，如「已同意·12/30 17:12」或「已同意」）
+        st_m = re.match(r"^(已同意|已通过|已驳回|已撤回|审批中|待审批|待办理|未开始|已办理|已抄送|已完成|同意)\s*(?:[·•]\s*(\d{1,4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}))?$", s)
+        if st_m:
+            st_val = st_m.group(1)
+            tm_val = st_m.group(2) or ""
+            if g["people"] and not g["people"][-1].get("acted_at") and tm_val:
+                # 人名与状态分两行时，补到上一个人名下
+                g["people"][-1]["status"] = st_val
+                g["people"][-1]["acted_at"] = tm_val
+            else:
+                g["header_status"] = st_val
+                if tm_val:
+                    g["header_time"] = tm_val
+            continue
+
+        # 3) 「姓名 + 状态·时间」同一行（如「程欣 已同意·12/30 17:12」）
+        mixed_m = re.match(r"^(.+?)\s+(已同意|已通过|已驳回|审批中|待审批|已办理|同意)(?:\s*[·•]\s*(\S.*))?$", s)
+        if mixed_m:
+            name_part = mixed_m.group(1).strip(" ·")
+            if name_part and len(name_part) <= 24:
+                g["people"].append({"name": name_part, "status": mixed_m.group(2), "acted_at": (mixed_m.group(3) or "").strip()})
+                continue
+
+        # 4) 纯人名（如「左婷」「七条渔贸易财务」「于龙」），过滤状态+时间残片
+        if re.match(r"^\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}", s):
+            if g["people"]:
+                g["people"][-1]["acted_at"] = s
+            continue
+        name_clean = s.strip(" ·")
+        if name_clean and name_clean not in ("或签", "会签") and len(name_clean) <= 30:
+            g["people"].append({"name": name_clean, "status": "", "acted_at": ""})
+
+    out: list[dict] = []
+    for g in groups:
+        role = g["role"]
+        hst = g.get("header_status") or ""
+        mode = g.get("mode") or ""
+        if not hst and role == "抄送人":
+            hst = "已抄送"
+        elif not hst:
+            hst = "待审批" if role not in ("发起人", "申请人", "提交人") else "已提交"
+        people = g["people"]
+        if not people:
+            continue
+        for p in people:
+            st = p.get("status") or hst
+            act = st + (f"（{mode}）" if mode and st == "审批中" else "")
+            out.append({
+                "node_name": role,
+                "approver": p["name"],
+                "action": act,
+                "comment": "",
+                "acted_at": p.get("acted_at") or "",
+                "status": st,
+            })
+    return out
+
+
+def parse_flow_from_text(text: str) -> list[dict]:
+    """从整段 OCR 文本或 raw_form_text 中截取「审批流程」段落并解析。"""
+    if not text or "审批流程" not in text:
+        return []
+    lines = str(text).splitlines()
+    # 找最后一个「审批流程」（详情窗口底部的流程区，而不是上文描述）
+    idxs = [i for i, l in enumerate(lines) if l.strip() == "审批流程"]
+    if not idxs:
+        # 尝试内联「审批流程：xxx」
+        m = re.search(r"审批流程[：:](.+)", text)
+        return []
+    start = idxs[-1]
+    return parse_flow_lines(lines[start:])
+
+
+def merge_flow_line_chunks(chunks: list[list[str]]) -> list[str]:
+    """按相邻屏重叠行合并「审批流程」文本行（先剥掉各屏底部页脚，防止页脚截断跨屏流程）。"""
+    merged: list[str] = []
+    for chunk in chunks:
+        clean_chunk = []
+        for l in chunk:
+            t = str(l).strip()
+            if any(m in t for m in FLOW_END_MARKERS) or t.startswith("三更多") or t in ("添加备注..", "添加备注...", "更多 ×回 √同意"):
+                break
+            clean_chunk.append(t)
+        if not clean_chunk:
+            continue
+        if not merged:
+            merged.extend(clean_chunk)
+            continue
+        # 跳过 merged 末尾与 clean_chunk 开头重叠的部分（允许最多 15 行重叠）
+        max_k = min(len(merged), len(clean_chunk), 15)
+        start_k = 0
+        for k in range(max_k, 0, -1):
+            if merged[-k:] == clean_chunk[:k]:
+                start_k = k
+                break
+        if start_k == 0:
+            # 退一步：OCR 错字导致整行不完全相等时，按「前 4 行内出现的锚点行」找衔接位置
+            overlap_tail = merged[max(0, len(merged) - 8):]
+            last_anchor = None
+            for ci in range(min(8, len(clean_chunk))):
+                cand = clean_chunk[ci]
+                if len(cand) >= 2 and (cand in overlap_tail or any(cand[:4] == m[:4] for m in overlap_tail if len(m) >= 4)):
+                    last_anchor = ci
+            start_k = last_anchor + 1 if last_anchor is not None else 0
+        merged.extend(clean_chunk[start_k:])
+    return merged
+
+
 def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
     """解析 CEF 渲染句柄的 UIA 文本节点列表（nodes 为 DOM 顺序，含 name/rect/ct）。"""
     texts: list[tuple[int, str, list[int]]] = []
@@ -357,6 +531,7 @@ def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
 
     declared: list[dict] = []
     seen_names: set[str] = set()
+    non_file_prefixes = ("发票明细", "电子票可", "直接上传", "附件（", "附件(", "审批流程")
     for i, (_, nm, _) in enumerate(texts):
         clean_nm = nm.strip()
         # 常规情况带扩展名；若出现省略号截断文本（… 或 ...），仅当紧跟大小标签（如 99.14KB）时才认定为附件名
@@ -371,34 +546,38 @@ def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
                 continue
             seen_names.add(clean_nm)
             declared.append({"name": clean_nm, "size_text": size_text})
+            continue
+        # WebView2 OCR 模式：一行里同时含文件名与大小（可能左侧粘有「附件（收款」等栏目名）
+        for m_tok in OCR_ATT_TOKEN_RE.finditer(clean_nm):
+            fname = m_tok.group(1).strip("（(【[]「")
+            size_text = (m_tok.group(2) or "").strip()
+            if not size_text:
+                for _, nn, _ in texts[i + 1 : i + 3]:
+                    if SIZE_TOKEN_RE.match(nn.replace(" ", "")):
+                        size_text = nn.strip()
+                        break
+            # 排除表单标签本身被误吞（如标签后没有空格直接粘了文件名是允许的，仅排除非文件前缀粘连造成的脏串）
+            if any(fname.startswith(p) and len(fname) > len(p) + 6 for p in non_file_prefixes):
+                # 尝试从 fname 内部截取最后一个合法文件名片段
+                sub_m = re.search(r"([\w\u4e00-\u9fa5()（）\-]+\.(?:pdf|xlsx?|docx?|zip|rar|png|jpe?g))$", fname, re.IGNORECASE)
+                if sub_m:
+                    fname = sub_m.group(1)
+            if fname.startswith("审批单详情截图") or fname in seen_names or len(fname) < 5:
+                continue
+            seen_names.add(fname)
+            declared.append({"name": fname, "size_text": size_text})
 
     flow: list[dict] = []
-    cur: dict | None = None
+    flow_lines: list[str] = []
     in_flow = False
     for _, nm, _ in texts:
-        if nm == "审批流程":
+        raw_nm = str(nm).strip()
+        if raw_nm == "审批流程":
             in_flow = True
             continue
-        if not in_flow:
-            continue
-        if any(mark in nm for mark in FLOW_END_MARKERS) or nm in ("更多", "驳回", "同意"):
-            break
-        if nm == "·":
-            continue
-        if nm in FLOW_ROLES:
-            if cur and (cur["approver"] or cur["action"]):
-                flow.append(cur)
-            cur = {"node_name": nm, "approver": "", "action": "", "comment": "", "acted_at": "", "status": ""}
-            continue
-        if cur is None:
-            cur = {"node_name": "审批节点", "approver": "", "action": "", "comment": "", "acted_at": "", "status": ""}
-        if nm in FLOW_STATUS:
-            cur["status"] = nm
-            cur["action"] = nm
-        elif not re.match(r"^\d{4}[-/年]", nm):
-            cur["approver"] = f"{cur['approver']}、{nm}" if cur["approver"] else nm
-    if cur and (cur["approver"] or cur["action"]):
-        flow.append(cur)
+        if in_flow:
+            flow_lines.append(raw_nm)
+    flow = parse_flow_lines(flow_lines)
 
     department = kv.get("所在部门") or kv.get("所属部门") or kv.get("部门", "")
     if not applicant:
@@ -410,8 +589,15 @@ def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
     applicant = applicant or "未知申请人"
 
     combined_text = " ".join([title] + [f"{k} {v}" for k, v in kv.items()])
-    compact = re.sub(r"\s+", "", combined_text)
-    if "采购" in compact:
+    # 类型判定只看单据标题、审批编号上方标题行、以及明确的表单标签（费用类型/报销类型/事由），
+    # 避免「所在部门=采购订单组」「备注=采购付款」把普通付款单误判为采购申请。
+    type_text = re.sub(r"\s+", "", f"{title} {kv.get('费用类型', '')} {kv.get('报销类型', '')} {kv.get('付款事由', '')}")
+    compact = re.sub(r"\s+", "", f"{title} {kv.get('申请事由', '')} {kv.get('费用说明', '')}")
+    if "付款申请" in type_text or ("付款金额" in kv and "费用金额" not in kv and "报销" not in title):
+        approval_type = "付款申请"
+    elif "采购申请" in type_text or "采购单" in type_text:
+        approval_type = "采购申请"
+    elif "采购" in type_text and "报销" not in title:
         approval_type = "采购申请"
     elif "出差申请" in compact or "差旅申请" in compact:
         approval_type = "出差申请"
@@ -438,6 +624,7 @@ def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
         "kv": kv,
         "declared_attachments": declared,
         "flow": flow,
+        "flow_lines": flow_lines,
         "full_text": full_text,
     }
 
@@ -469,7 +656,11 @@ def merge_parsed_snapshots(snaps: list[dict]) -> dict:
             merged["card_title"] = p["card_title"]
     merged["kv"] = kv
     merged["declared_attachments"] = declared
-    merged["flow"] = best_flow
+    # 合并各屏「审批流程」行（处理跨屏重叠），比单纯取最长一屏更完整
+    if any(p.get("flow_lines") for p in snaps):
+        merged["flow"] = parse_flow_lines(["审批流程"] + merge_flow_line_chunks([p.get("flow_lines") or [] for p in snaps]))
+    else:
+        merged["flow"] = best_flow
     # 汇总金额优先
     for p in snaps:
         if p.get("amount") and p.get("amount_from_summary"):
@@ -643,8 +834,6 @@ def build_catalog_entry(parsed: dict, biz_files: list[dict], screenshot_paths: l
         fields["未下载到原件的附件名"] = "、".join(missing_names)
     else:
         fields.pop("未下载到原件的附件名", None)
-    if declared_names:
-        fields["已下载原件数"] = f"{len(cached_names)}/{len(declared_names)}"
 
     raw_lines = [
         "来源：Windows 企业微信真实详情（只读采集）",
@@ -846,6 +1035,88 @@ def _find_windows_by_class(cls_name: str) -> list[int]:
     return out
 
 
+def _find_popup_menu_item(label: str = "工作台") -> tuple[int, int] | None:
+    """在企业微信「更多」弹出菜单（独立顶层 DuiMenuWnd）中按 OCR 找到菜单项并返回屏幕坐标。
+
+    窗口缩小时左侧导航栏会把「工作台」收进「更多」弹层，该弹层不属于主窗口截图范围，
+    必须枚举独立顶层窗口再 OCR。
+    """
+    import win32gui as _wg
+
+    popups: list[int] = []
+    _wg.EnumWindows(
+        lambda h, a: (
+            a.append(h)
+            if _wg.IsWindowVisible(h) and _wg.GetClassName(h) in ("DuiMenuWnd", "DuiMenuWindow")
+            else None
+        )
+        or True,
+        popups,
+    )
+    for h in popups:
+        try:
+            r = _wg.GetWindowRect(h)
+            if r[2] - r[0] > 600 or r[3] - r[1] > 600:
+                continue
+            im = _print_window(h)
+            for (l, t, rr, bb, txt) in _ocr_lines_2x(im):
+                if txt.strip() == label:
+                    return r[0] + (l + rr) // 2, r[1] + (t + bb) // 2
+        except Exception:
+            continue
+    return None
+
+
+def _is_workbench_grid_text(text: str) -> bool:
+    """判断 OCR 文本是否处于企业微信「工作台」宫格页（避免把聊天列表的「行业资讯」等误判为工作台）。"""
+    t = text or ""
+    return ("全部应用" in t) or ("选应用" in t)
+
+
+def _approval_card_candidates(lines: list[tuple]) -> list[tuple[int, int, int, int]]:
+    """从工作台宫格页 OCR 行中筛选「审批」应用卡片候选框（按匹配质量排序）。
+
+    排除审批管理、审批编号、审批模板、聊天消息描述等长文本；
+    允许 OCR 偶尔把左侧小图标字符混入标题（如「H审批」「E审批」）。
+    """
+    scored: list[tuple[int, int, int, tuple[int, int, int, int]]] = []
+    for item in lines:
+        if len(item) < 5:
+            continue
+        l, t, rr, bb, txt = item[:5]
+        s = str(txt or "").strip().replace(" ", "")
+        if l <= 65 or t <= 85 or not s:
+            continue
+        if any(k in s for k in ("管理", "编号", "模板", "详情", "流程", "单号", "已处理", "待处理", "我收到", "发起")):
+            continue
+        if s == "审批":
+            score = 0
+        elif s == "审批申请":
+            score = 1
+        elif len(s) <= 5 and "审批" in s and not s.startswith("审批"):
+            # 形如 H审批 / E审批 的图标混入情况
+            score = 2
+        else:
+            continue
+        scored.append((score, t, l, (int(l), int(t), int(rr), int(bb))))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [box for _, _, _, box in scored]
+
+
+def _wheel_at_screen_point(screen_x: int, screen_y: int, delta_units: int):
+    """在指定屏幕坐标滚动滚轮，完成后恢复原光标位置。"""
+    u32 = _user32()
+    cur = wintypes.POINT()
+    u32.GetCursorPos(ctypes.byref(cur))
+    try:
+        u32.SetCursorPos(int(screen_x), int(screen_y))
+        time.sleep(0.1)
+        _wheel(delta_units)
+        time.sleep(0.05)
+    finally:
+        u32.SetCursorPos(cur.x, cur.y)
+
+
 def _get_render_hwnd(dh: int) -> int | None:
     import win32gui
 
@@ -905,55 +1176,50 @@ def _save_ui_cache_entry(key: str, rx: float, ry: float):
 def _find_detail_next_btn_offset(dh: int, force_scan: bool = False) -> tuple[int, int]:
     """动态定位详情底部「>」翻下一页按钮相对窗口左上角的偏移（不写死像素，兼容任意窗口尺寸/DPI）。
 
-    底部工具栏位于详情窗口最底部约 4.5%~5% 高度处，「<」「>」位于工具栏左侧约 13%~20% 宽度处。
-    用 PrintWindow 取图后按「按钮文字灰色像素分布」在预估区域附近做二次微校准。
+    注意：首页时「<」常为灰色禁用（深阈值扫不到，只剩一个暗簇），「更多」文字块在右侧；
+    不能盲目取簇列表第二个元素，否则会把「更多」当成「>」点错。
     """
     import win32gui
 
     l, t, r, b = win32gui.GetWindowRect(dh)
     w, h = max(320, r - l), max(240, b - t)
-    # 优先使用已记录的相对比例坐标，避免每次翻页都做像素扫描
-    if not force_scan:
-        cached = _load_ui_cache().get("detail_next_btn")
-        if cached and isinstance(cached.get("rx"), (int, float)) and isinstance(cached.get("ry"), (int, float)):
-            return int(round(w * cached["rx"])), int(round(h * cached["ry"]))
     try:
         im = _print_window(dh).convert("L")
-        # 底部工具栏中心线附近扫描 x ∈ [w*0.04, w*0.30] 的图标像素列（兼容旧版 x≈116 与 WebView2 新版 x≈48/72）
-        y_band_top = max(0, h - int(round(h * 0.09)))
+        # 扫描左侧箭头区（x 在窗口宽度的 5%~27% 之间，避开右侧「更多」文字），按窄簇（箭头宽≤12px）识别
+        y_band_top = max(0, h - int(round(h * 0.08)))
         y_band_bot = min(h - 1, h - int(round(h * 0.03)))
-        xs = range(max(8, int(w * 0.04)), min(w - 10, int(w * 0.30)))
-        col_counts = []
-        for x in xs:
-            cnt = 0
-            for yy in range(y_band_top, y_band_bot, 2):
-                if im.getpixel((x, yy)) < 210:
-                    cnt += 1
-            col_counts.append((x, cnt))
-        active_xs = [x for x, c in col_counts if c >= 2]
-        if active_xs:
-            clusters: list[list[int]] = []
-            for x in active_xs:
-                if not clusters or x - clusters[-1][-1] > 12:
-                    clusters.append([x])
-                else:
-                    clusters[-1].append(x)
-            centers = [sum(c) / len(c) for c in clusters]
-            # 最左侧簇一般是「<」，紧挨着的第二个簇是「>」
-            if len(centers) >= 2:
-                next_x = int(round(centers[1]))
-                # y 中心取按钮所在像素行的平均中心
-                ys = []
-                for yy in range(y_band_top, y_band_bot):
-                    if im.getpixel((int(round(next_x)), yy)) < 210:
-                        ys.append(yy)
+        x_start, x_end = max(12, int(w * 0.05)), min(w - 12, int(w * 0.27))
+        active_xs: list[int] = []
+        for x in range(x_start, x_end):
+            cnt = sum(1 for yy in range(y_band_top, y_band_bot) if im.getpixel((x, yy)) < 215)
+            if cnt >= 3:
+                active_xs.append(x)
+        clusters: list[list[int]] = []
+        for x in active_xs:
+            if not clusters or x - clusters[-1][-1] > 10:
+                clusters.append([x])
+            else:
+                clusters[-1].append(x)
+        narrow = [c for c in clusters if (c[-1] - c[0] + 1) <= 12]
+        if len(narrow) >= 2:
+            # 两个箭头簇都存在：第二簇（右侧那个）为「>」
+            next_x = int(round((narrow[1][0] + narrow[1][-1]) / 2))
+            cx0 = next_x
+            ys = [yy for yy in range(y_band_top, y_band_bot) if im.getpixel((cx0, yy)) < 220]
+            next_y = int(round(sum(ys) / len(ys))) if ys else (h - int(round(h * 0.047)))
+            return next_x, next_y
+        if len(narrow) == 1:
+            cx = int(round((narrow[0][0] + narrow[0][-1]) / 2))
+            if cx >= w * 0.15:
+                # 只有一个暗箭头且偏右：它就是「>」（左侧「<」禁用变浅）
+                ys = [yy for yy in range(y_band_top, y_band_bot) if im.getpixel((cx, yy)) < 220]
                 next_y = int(round(sum(ys) / len(ys))) if ys else (h - int(round(h * 0.047)))
-                _save_ui_cache_entry("detail_next_btn", next_x / w, next_y / h)
-                return next_x, next_y
+                return cx, next_y
+            # 唯一的暗箭头是左侧「<」（说明已到最后一页），仍返回预期「>」位置让点击自然不生效结束
     except Exception:
         pass
-    # 兜底：优先取较常见的比例（左侧 6%~17% 区域）
-    base_x = int(round(w * 0.11))
+    # 兜底：常见左排「>」位置比例约 0.17w（避免错误使用到「更多」的 0.28w）
+    base_x = int(round(w * 0.17))
     base_y = h - int(round(h * 0.047))
     return base_x, base_y
 
@@ -1438,6 +1704,134 @@ def _save_status(job_dir: Path, st: dict):
     os.replace(tmp, job_dir / "status.json")
 
 
+class _FetchJournal:
+    """把一次「点击抓取」的完整执行过程持久化到 task_runs + system_events。
+
+    所有数据库操作都静默兜底，绝不能因为记录日志失败而中断企业微信只读采集。
+    """
+
+    def __init__(self, db_path: Path, run_id: str, job_id: str, max_cards: int):
+        from persistence.db import get_session_factory
+
+        self.db_path = db_path
+        self.run_id = run_id
+        self.job_id = job_id
+        self.max_cards = max_cards
+        self.Session = get_session_factory(db_path)
+        self.last_msg = ""
+        self.summary = {
+            "execution_kind": "fetch",
+            "job_id": job_id,
+            "max_cards": max_cards,
+            "official_pending_total": 0,
+            "seen_pending_count": 0,
+            "new_collected": 0,
+            "skipped_non_pending": 0,
+            "synced_status_count": 0,
+            "inactive_marked": 0,
+            "outcome": "running",
+            "result_note": "",
+        }
+
+    def start(self):
+        from persistence.db import SystemEvent, TaskRun, utc_now
+
+        now = utc_now()
+        with self.Session() as s:
+            run = s.get(TaskRun, self.run_id)
+            if not run:
+                run = TaskRun(run_id=self.run_id, started_at=now, status="RUNNING")
+                s.add(run)
+            run.started_at = run.started_at or now
+            run.ended_at = ""
+            run.trigger = "manual_fetch"
+            run.status = "RUNNING"
+            run.source_adapter = "wecom_win_live"
+            run.error_message = ""
+            run.summary_json = json.dumps(self.summary, ensure_ascii=False)
+            s.add(SystemEvent(
+                event_id="ev_" + hashlib.md5(f"{self.run_id}:{now}:start".encode()).hexdigest()[:16],
+                run_id=self.run_id, level="INFO", event_type="FETCH_START",
+                message=f"点击「开始抓取」启动真实只读采集（本次最多新采 {self.max_cards} 张）", created_at=now,
+            ))
+            s.commit()
+
+    def log(self, msg: str, level: str = "INFO"):
+        from persistence.db import SystemEvent, utc_now
+
+        text = (msg or "").strip()
+        if not text or text == self.last_msg:
+            return
+        self.last_msg = text
+        with self.Session() as s:
+            s.add(SystemEvent(
+                event_id="ev_" + uuid.uuid4().hex[:16],
+                run_id=self.run_id, level=level, event_type="FETCH_PROGRESS",
+                message=text, created_at=utc_now(),
+            ))
+            s.commit()
+
+    def update_stats(self, **kw):
+        from persistence.db import TaskRun
+
+        self.summary.update(kw)
+        with self.Session() as s:
+            run = s.get(TaskRun, self.run_id)
+            if run:
+                merged = json.loads(run.summary_json or "{}")
+                merged.update(self.summary)
+                run.summary_json = json.dumps(merged, ensure_ascii=False)
+                s.commit()
+
+    def finish(self, run_status: str, message: str, outcome: str, level: str = "INFO", is_error: bool = False, extra_stats: dict | None = None):
+        from persistence.db import SystemEvent, TaskRun, utc_now
+
+        if extra_stats:
+            self.summary.update(extra_stats)
+        self.summary.update({"outcome": outcome, "result_note": message})
+        now = utc_now()
+        with self.Session() as s:
+            run = s.get(TaskRun, self.run_id)
+            if run:
+                merged = json.loads(run.summary_json or "{}")
+                merged.update(self.summary)
+                run.summary_json = json.dumps(merged, ensure_ascii=False)
+                run.status = run_status
+                run.ended_at = now
+                run.error_message = message[:500] if is_error else ""
+            s.add(SystemEvent(
+                event_id="ev_" + uuid.uuid4().hex[:16],
+                run_id=self.run_id, level=level,
+                event_type="FETCH_FAIL" if is_error else "FETCH_DONE",
+                message=message, created_at=now,
+            ))
+            s.commit()
+
+    def safe_start(self):
+        try:
+            self.start()
+        except Exception:
+            pass
+
+    def safe_log(self, msg: str, level: str = "INFO"):
+        try:
+            self.log(msg, level)
+        except Exception:
+            pass
+
+    def safe_stats(self, **kw):
+        try:
+            self.update_stats(**kw)
+        except Exception:
+            pass
+
+    def safe_finish(self, *args, **kwargs):
+        try:
+            self.finish(*args, **kwargs)
+        except Exception:
+            pass
+
+
 def _client_origin_offset(hwnd: int) -> tuple[int, int]:
     import win32gui
 
@@ -1564,7 +1958,7 @@ def _download_declared_attachments(
     return dl_files, notes
 
 
-def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 4.2) -> dict:
+def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 4.2, run_id: str = "") -> dict:
     _require_windows()
     import win32gui
 
@@ -1576,6 +1970,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
     comtypes.CoInitialize()
     job_dir.mkdir(parents=True, exist_ok=True)
     max_cards = max(1, min(int(max_cards), 20))
+    run_id = run_id or ("run_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
     st = {
         "job_id": job_id,
         "running": True,
@@ -1586,10 +1981,11 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         "processed": 0,
         "total": max_cards,
         "count": 0,
-        "run_id": "",
+        "run_id": run_id,
         "started_at": time.time(),
     }
     _save_status(job_dir, st)
+    journal: _FetchJournal | None = None
 
     detail_hwnds_to_close: set[int] = set()
     catalog: dict[str, dict] = {}
@@ -1603,6 +1999,8 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
     def heartbeat(msg: str):
         st["message"] = msg
         _save_status(job_dir, st)
+        if journal is not None:
+            journal.safe_log(msg)
 
     try:
         guard()
@@ -1636,6 +2034,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         time.sleep(1.0)
 
         cfg = load_config()
+        db_path = Path(cfg["app"]["data_dir"]) / "database" / "auditor.db"
+        journal = _FetchJournal(db_path, run_id, job_id, max_cards)
+        journal.safe_start()
+        journal.safe_log(st.get("message") or "正在初始化采集环境…")
         tess_dir = ""
         ocr = RapidOCRLocal(cfg)
 
@@ -1764,11 +2166,22 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             """按「固定/记忆坐标先试 -> 点完验证结果 -> 不对再视觉 OCR 找 -> 找到后记录坐标」自愈闭环导航。"""
             menu_misses = 0
             card_misses = 0
+            card_scroll_attempts = 0
+            more_fallback_used = False
+            rail_attempts = 0
             for step in range(12):
                 guard()
                 owner, rh, ft, nd = _find_pending_list_target()
                 if ft and _is_pending_list_text(ft):
                     return owner, rh, ft, nd
+
+                # 若「更多」弹出菜单已经打开，直接点其中的「工作台」（窄窗口侧边栏收起场景）
+                popup_workbench = _find_popup_menu_item("工作台")
+                if popup_workbench:
+                    heartbeat("检测到侧边栏「更多」菜单，点击其中的「工作台」…")
+                    _physical_click_screen(*popup_workbench)
+                    time.sleep(3.2)
+                    continue
 
                 lines, ml, mt, m_ft = _main_ocr()
                 left_menu = [(l, (t + bb) // 2, txt.strip()) for (l, t, rr, bb, txt) in lines if l < 170 and 50 < t < 460]
@@ -1813,40 +2226,47 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                     time.sleep(3.0)
                     continue
 
-                # 工作台宫格页：先按固定/记忆坐标直接点「审批」卡片，点不对再用 OCR 视觉找
-                in_workbench_grid = any(k in m_ft for k in ("全部应用", "行业资讯", "选应用", "找服务", "客户联系"))
+                # 工作台宫格页特征必须足够严格：聊天列表里也有「行业资讯」等会话名，不能作为工作台特征。
+                in_workbench_grid = _is_workbench_grid_text(m_ft)
                 if in_workbench_grid and card_misses == 0:
                     rx, ry = _get_fixed_or_cached("approval_app_card")
                     # 若记忆点落在左侧栏（<0.06）则不用
                     if rx > 0.08:
                         click_x = int(round((win32gui.GetWindowRect(main_hwnd)[2] - ml) * rx))
                         click_y = int(round((win32gui.GetWindowRect(main_hwnd)[3] - mt) * ry))
-                        heartbeat("按固定/已记录位置尝试点击工作台「审批」卡片…")
+                        # 只有记忆位置附近确实是「审批」文字时才直接点，避免窗口缩窄/布局变化后盲点空白
+                        near_approval = any(
+                            abs((l + rr) // 2 - click_x) < 70 and abs((t + bb) // 2 - click_y) < 45
+                            for (l, t, rr, bb) in _approval_card_candidates(lines)
+                        )
+                        if near_approval:
+                            heartbeat("按固定/已记录位置尝试点击工作台「审批」卡片…")
+                            _click_main_rel(click_x, click_y)
+                            card_misses += 1
+                            time.sleep(3.5)
+                            continue
+
+                # 视觉找工作台里的「审批」卡片文字：必须确认当前确实在工作台宫格页，
+                # 否则聊天列表里同名的「审批」会话会被误点。
+                if in_workbench_grid:
+                    ap_card = _approval_card_candidates(lines)
+                    if ap_card:
+                        l, t, rr, bb = sorted(ap_card, key=lambda x: (x[1], x[0]))[0]
+                        click_x, click_y = (l + rr) // 2, (t + bb) // 2
+                        heartbeat("视觉识别「审批」应用位置并点击…")
                         _click_main_rel(click_x, click_y)
-                        card_misses += 1
-                        time.sleep(3.5)
+                        _record_main_rel_pos("approval_app_card", click_x, click_y)
+                        card_misses = 0
+                        time.sleep(4.0)
                         continue
-
-                # 视觉找工作台里的「审批」卡片文字（排除顶部标签栏与左栏）
-                ap_card = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if txt.strip() in ("审批", "审批申请") and l > 65 and t > 85]
-                if ap_card:
-                    l, t, rr, bb = sorted(ap_card, key=lambda x: (x[1], x[0]))[0]
-                    click_x, click_y = (l + rr) // 2, (t + bb) // 2
-                    heartbeat("视觉识别「审批」应用位置并点击…")
-                    _click_main_rel(click_x, click_y)
-                    _record_main_rel_pos("approval_app_card", click_x, click_y)
-                    card_misses = 0
-                    time.sleep(4.0)
-                    continue
-
-                # 顶部标签栏已有打开的「审批」页签（y < 45）且不在工作台页
-                if not in_workbench_grid:
-                    top_tab = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if t < 45 and l > 55 and txt.strip() in ("审批", "审批 ")]
-                    if top_tab:
-                        l, t, rr, bb = top_tab[0]
-                        heartbeat("切换到顶部「审批」标签页…")
-                        _click_main_rel((l + rr) // 2, (t + bb) // 2)
-                        time.sleep(3.5)
+                    # 当前屏未看到「审批」卡片（例如窗口较窄、宫格排布紧凑或被滚到下方）：在宫格主区域小步滚动查找
+                    if card_scroll_attempts < 4:
+                        card_scroll_attempts += 1
+                        ml_w = win32gui.GetWindowRect(main_hwnd)[2] - ml
+                        mh_h = win32gui.GetWindowRect(main_hwnd)[3] - mt
+                        heartbeat("工作台当前屏未看到「审批」卡片，滚动宫格继续查找…")
+                        _wheel_at_screen_point(ml + int(ml_w * 0.6), mt + int(mh_h * 0.55), -180)
+                        time.sleep(1.6)
                         continue
 
                 # 不在工作台页（聊天页等）：先点固定/记忆「工作台」导航图标位置，必要时再视觉校准
@@ -1855,9 +2275,50 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 rail = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 65 and "工作台" in txt and t > 80]
                 if rail:
                     l, t, rr, bb = rail[0]
-                    click_x, click_y = (l + rr) // 2, max(40, t - 15)
-                    _record_main_rel_pos("workbench_rail", click_x, click_y)
+                    if rail_attempts == 0:
+                        # 第一次点文字上方图标中心（图标中心距文字顶约 1.45 倍文字高度，避免点到图标下沿缝隙）
+                        icon_off = max(20, int(round((bb - t) * 1.45)))
+                        click_x, click_y = (l + rr) // 2, max(40, t - icon_off)
+                    elif rail_attempts == 1:
+                        # 部分客户端点击文字本身更灵敏，第二次改点文字中心
+                        click_x, click_y = (l + rr) // 2, (t + bb) // 2
+                    else:
+                        mw_w = win32gui.GetWindowRect(main_hwnd)[2] - ml
+                        mh_h = win32gui.GetWindowRect(main_hwnd)[3] - mt
+                        click_x, click_y = int(round(mw_w * rx)), int(round(mh_h * ry))
+                    if rail_attempts < 2:
+                        _record_main_rel_pos("workbench_rail", click_x, click_y)
+                    rail_attempts += 1
                 else:
+                    # 窗口较窄时左侧导航收起，左下角出现「更多」；先点它展开菜单，再在弹层里找「工作台」
+                    mw_h = win32gui.GetWindowRect(main_hwnd)[3] - mt
+                    more_hits = [(l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 90 and txt.strip() == "更多" and t > mw_h * 0.55]
+                    if more_hits:
+                        l, t, rr, bb = more_hits[-1]
+                        heartbeat("侧边栏已收起，点击「更多」展开工作台入口…")
+                        _click_main_rel((l + rr) // 2, (t + bb) // 2)
+                        time.sleep(1.4)
+                        popup_workbench = _find_popup_menu_item("工作台")
+                        if popup_workbench:
+                            heartbeat("在「更多」菜单中选择「工作台」…")
+                            _physical_click_screen(*popup_workbench)
+                            time.sleep(3.2)
+                        else:
+                            time.sleep(0.8)
+                        continue
+                    # OCR 没识别到「更多」文字但窗口明显收窄：尝试左下角底部图标一次，并检查是否弹出工作台菜单
+                    mw_w = win32gui.GetWindowRect(main_hwnd)[2] - ml
+                    if mw_w < 1100 and not more_fallback_used:
+                        more_fallback_used = True
+                        heartbeat("侧边栏未识别到「更多」文字，尝试点击左下角「更多」图标…")
+                        _click_main_ratio(0.028, 0.85)
+                        time.sleep(1.4)
+                        popup_workbench = _find_popup_menu_item("工作台")
+                        if popup_workbench:
+                            heartbeat("在「更多」菜单中选择「工作台」…")
+                            _physical_click_screen(*popup_workbench)
+                            time.sleep(3.2)
+                        continue
                     click_x = int(round((win32gui.GetWindowRect(main_hwnd)[2] - ml) * rx))
                     click_y = int(round((win32gui.GetWindowRect(main_hwnd)[3] - mt) * ry))
                 _click_main_rel(click_x, click_y)
@@ -1901,9 +2362,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         if not (w_full or pending_list_rh):
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_CARDS",
-                "count": 0, "run_id": "",
+                "count": 0, "run_id": run_id,
                 "message": "未能自动进入官方「待处理」列表（已尝试打开工作台→审批→待处理）。请确认企业微信主窗口可正常显示后重试。",
             })
+            journal.safe_finish("PARTIAL", st["message"], "nav_failed", level="WARN", is_error=True)
             _save_status(job_dir, st)
             return st
 
@@ -1915,10 +2377,11 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         if not pending_rows and official_pending_total == 0:
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_NEW",
-                "count": 0, "run_id": "",
+                "count": 0, "run_id": run_id,
                 "message": "官方「待处理」列表为空，当前没有审批中的事项。",
             })
             _mark_inactive_pending_in_db(Path(cfg["app"]["data_dir"]) / "database" / "auditor.db", set())
+            journal.safe_finish("COMPLETED", st["message"], "empty_pending", extra_stats={"official_pending_total": 0})
             _save_status(job_dir, st)
             for dh in _find_windows_by_class("ApprovalCefBrowserWindow"):
                 _user32().PostMessageW(dh, 0x0010, 0, 0)
@@ -1928,9 +2391,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         if not pending_rows:
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_CARDS",
-                "count": 0, "run_id": "",
+                "count": 0, "run_id": run_id,
                 "message": "「待处理」列表存在待办标记但未识别到可点击的「审批中」行，请手动打开后重试。",
             })
+            journal.safe_finish("PARTIAL", st["message"], "no_clickable_row", level="WARN", is_error=True, extra_stats={"official_pending_total": official_pending_total})
             _save_status(job_dir, st)
             return st
 
@@ -1963,9 +2427,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         if not detail_hwnd:
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_CARDS",
-                "count": 0, "run_id": "",
+                "count": 0, "run_id": run_id,
                 "message": "已点击「待处理」列表第一行但未弹出详情窗口，请确认企业微信未被弹窗遮挡。",
             })
+            journal.safe_finish("PARTIAL", st["message"], "detail_open_failed", level="WARN", is_error=True, extra_stats={"official_pending_total": official_pending_total})
             _save_status(job_dir, st)
             return st
         heartbeat(f"已通过官方「待处理」列表打开审批详情（待办 {official_pending_total or len(pending_rows)} 张），开始按顺序检查…")
@@ -2148,7 +2613,6 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             transcript_text = "\n".join(
                 ["来源：Windows 企业微信只读详情（分段 UIA 原文）"]
                 + [f"{k}：{v}" for k, v in (parsed.get("kv") or {}).items()]
-                + [f"声明附件 {i + 1}：{d['name']}（{d.get('size_text') or ''}）" + (f" [{att_notes[d['name']]}]" if d["name"] in att_notes else "") for i, d in enumerate(parsed["declared_attachments"])]
             )
             entry = build_catalog_entry(parsed, biz_files, screenshot_paths, transcript_text)
             entry["approval_id"] = ext_id0
@@ -2174,7 +2638,12 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         # 同步已完结单据状态：只有当「已翻到待处理列表末尾」或「已覆盖官方页签上的待处理总数」时，
         # 才把库中仍为「审批中」但不在本次已见待审集合里的旧单标记为「已审批」，避免提前抓满 max_cards 时误伤未扫到的待办。
         inactive_marked = 0
-        full_coverage = reached_list_end or (official_pending_total > 0 and len(seen_pending_in_official) >= official_pending_total)
+        # 安全约束：只有真正覆盖了官方待办总数（或官方列表为空）时才隐藏其它旧单；
+        # 绝不能因为单次翻页按钮点不动（reached_list_end）就把其余未看到的待办误判成已审批而隐藏！
+        full_coverage = (
+            (official_pending_total > 0 and len(seen_pending_in_official) >= official_pending_total)
+            or (official_pending_total == 0 and not catalog and not seen_pending_in_official)
+        )
         if full_coverage:
             inactive_marked = _mark_inactive_pending_in_db(db_path, seen_pending_in_official)
         if inactive_marked:
@@ -2192,8 +2661,19 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 "ok": True,
                 "stage": "NO_NEW",
                 "count": 0,
-                "run_id": "",
+                "run_id": run_id,
             })
+            journal.safe_finish(
+                "COMPLETED", st["message"], "no_new",
+                extra_stats={
+                    "official_pending_total": official_pending_total,
+                    "seen_pending_count": len(seen_pending_in_official),
+                    "inactive_marked": inactive_marked,
+                    "skipped_non_pending": int(locals().get("skipped_done", 0) or 0),
+                    "synced_status_count": int(locals().get("synced_status", 0) or 0),
+                    "new_collected": 0,
+                },
+            )
             _save_status(job_dir, st)
             return st
         _save_status(job_dir, st)
@@ -2238,19 +2718,40 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         ap.amount = entry["amount"]
                 s.commit()
 
-        res = runner.run(trigger="win_live_readonly", inject_transient_fault=False)
+        res = runner.run(run_id=run_id, trigger="win_live_readonly", inject_transient_fault=False)
+        final_msg = (
+            f"真实只读采集完成：本次新采集 {len(catalog)} 张审批中单据，规则核验与报告已生成"
+            + (f"；另有 {inactive_marked} 张已完结旧单已归档隐藏" if inactive_marked else "")
+            + "。"
+        )
+        runner_status = "COMPLETED" if res.get("status") == "COMPLETED" else "PARTIAL"
+        journal.safe_finish(
+            runner_status,
+            final_msg if runner_status == "COMPLETED" else (res.get("message") or final_msg),
+            "new_collected",
+            extra_stats={
+                "official_pending_total": official_pending_total,
+                "seen_pending_count": len(seen_pending_in_official),
+                "new_collected": len(catalog),
+                "inactive_marked": inactive_marked,
+                "skipped_non_pending": int(locals().get("skipped_done", 0) or 0),
+                "synced_status_count": int(locals().get("synced_status", 0) or 0),
+            },
+        )
         st.update({
             "running": False,
             "done": True,
-            "ok": True,
+            "ok": runner_status == "COMPLETED",
             "stage": "DONE",
             "run_id": res.get("run_id", ""),
             "count": len(catalog),
-            "message": f"真实只读采集完成：共 {len(catalog)} 张单据，已生成核验结果与报告。",
+            "message": final_msg,
         })
         _save_status(job_dir, st)
         return st
     except Exception as exc:
+        if journal is not None:
+            journal.safe_finish("FAILED", str(exc)[:500], "error", level="ERROR", is_error=True, extra_stats={"new_collected": len(catalog)})
         st.update({
             "running": False,
             "done": True,
@@ -2280,8 +2781,9 @@ def main():
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--max-cards", type=int, default=10)
     parser.add_argument("--interval", type=float, default=4.2)
+    parser.add_argument("--run-id", default="")
     args = parser.parse_args()
-    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval)
+    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval, run_id=args.run_id)
 
 
 if __name__ == "__main__":
