@@ -1226,6 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
         filt = q.get("filter", "all")
         search = q.get("q", "").strip().lower()
         pending_only = q.get("pending_only", "") == "1"
+        done_only = q.get("done_only", "") == "1"
         with CTX.Session() as s:
             if not run_id:
                 latest = s.scalar(select(TaskRun).order_by(TaskRun.started_at.desc()).limit(1))
@@ -1239,6 +1240,25 @@ class Handler(BaseHTTPRequestHandler):
                         .order_by(Approval.external_approval_id.desc())
                     ).all()
                 )
+            elif done_only:
+                # 跨批次汇总已完结（非「审批中」）的真实采集单据：同一审批编号若被多次抓取，只取最新更新的一条
+                all_done = list(
+                    s.scalars(
+                        select(Approval)
+                        .where(Approval.source_app == "wecom_win_live", Approval.status != "审批中")
+                        .order_by(Approval.external_approval_id.desc(), Approval.updated_at.desc())
+                        .limit(300)
+                    ).all()
+                )
+                seen_done_ext: set[str] = set()
+                aps = []
+                for a_row in all_done:
+                    if a_row.external_approval_id in seen_done_ext:
+                        continue
+                    seen_done_ext.add(a_row.external_approval_id)
+                    aps.append(a_row)
+                    if len(aps) >= 60:
+                        break
             else:
                 aps = list(s.scalars(select(Approval).where(Approval.run_id == run_id).order_by(Approval.external_approval_id)).all()) if run_id else []
             pks = [a.id for a in aps]

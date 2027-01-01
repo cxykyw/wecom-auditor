@@ -2,7 +2,7 @@
 
 - scope = "pending_only"：默认增量，只抓官方「待处理」里未抓过的新审批中单；
 - scope = "history_done"：抓官方「已处理」列表里的历史审批单（已通过/已同意/已驳回等，用于事后复核金额与单据）；
-- scope = "all_status"：不限状态混合抓取（先抓「待处理」未审单，不够数量再自动接着抓「已处理」列表的历史单补齐）。
+仅保留两种范围：抓未审批的新单（增量） 或 抓历史已处理单据（复核金额与票据）。
 
 max_cards 支持 1 ~ 50 张。
 """
@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VALID_SCOPES = {"pending_only", "history_done", "all_status"}
+VALID_SCOPES = {"pending_only", "history_done"}
 
 DEFAULT_FETCH_CONFIG: dict[str, Any] = {
     "scope": "pending_only",

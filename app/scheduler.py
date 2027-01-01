@@ -77,7 +77,7 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError("单次最多抓取单据数需在 1 ~ 50 张之间")
     cfg["max_cards"] = mc
     sc = str(cfg.get("scope") or "pending_only")
-    if sc not in ("pending_only", "history_done", "all_status"):
+    if sc not in ("pending_only", "history_done"):
         sc = "pending_only"
     cfg["scope"] = sc
     cfg["retry_minutes"] = max(1, min(int(cfg.get("retry_minutes", 2) or 2), 30))

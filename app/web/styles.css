@@ -476,6 +476,19 @@ input, select, textarea { font-family: inherit; }
 .workbench-grid { grid-template-columns: 290px minmax(0, 1fr); gap: 14px; }
 .list-panel, .detail-panel { border-radius: 8px; box-shadow: none; border: 1px solid #ebeef2; }
 .approval-list { max-height: calc(100vh - 170px); }
+.list-section-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 12px; font-size: 12.5px; font-weight: 600; color: #1f2937;
+  background: #fafbfc; border-bottom: 1px solid #eef1f5;
+}
+.list-section-cnt {
+  font-size: 11px; font-weight: 600; color: #64748b; background: #eef2f6;
+  border-radius: 10px; padding: 0 6px; line-height: 17px;
+}
+.list-section-done { border-top: 1px solid #e5e9f0; }
+.list-section-hint { margin-left: auto; font-size: 11px; font-weight: 400; color: #94a3b8; }
+.approval-list-top { max-height: 31vh; min-height: 110px; }
+.approval-list-done { max-height: 27vh; min-height: 90px; }
 .list-toolbar { padding: 10px 12px; border-bottom: 1px solid #f2f3f5; }
 .list-toolbar .input { font-size: 12.5px; padding: 6px 10px; }
 .filter-pills { margin-top: 8px; }

@@ -235,11 +235,12 @@ function pollLiveFetch(jobId) {
       }
       if (st.ok && st.run_id && (st.count || 0) > 0) {
         state.runId = st.run_id;
-        state.selectedApprovalId = '';
-        // 若本次是非「待处理」增量抓取（含历史已通过单据），自动切到「本批次」标签让用户直接看到
-        if (st.scope && st.scope !== 'pending_only') {
-          state.filter = 'batch';
-          document.querySelectorAll('.fp').forEach(b => b.classList.toggle('active', b.dataset.filter === 'batch'));
+        // 抓历史已处理单时，自动选中刚抓回的第一条历史单，右侧立即展示核验结果
+        if (st.scope && st.scope === 'history_done') {
+          state.selectedApprovalId = '';
+          state.preferDoneOnNextRefresh = true;
+        } else {
+          state.selectedApprovalId = '';
         }
         await loadRunsSelect(st.run_id);
         await refreshAll();
@@ -270,13 +271,24 @@ async function refreshAll() {
   await Promise.all([loadRunsSelect(), loadApprovals()]);
   const ov = await api('/api/overview?run_id=' + encodeURIComponent(state.runId)).catch(() => ({ run_id: state.runId, counts: {} }));
   renderRunnerAndKpis(ov);
-  // 校验当前选中的单据是否仍在待审列表中（如果已变成已通过/已驳回则从右侧清掉并自动选第一条）
-  const isBatch = state.filter === 'batch';
-  const listParams = new URLSearchParams({ pending_only: isBatch ? '0' : '1', filter: isBatch ? 'all' : (state.filter || 'all'), q: state.search || '' });
-  if (isBatch && state.runId) listParams.set('run_id', state.runId);
-  const curList = await api('/api/approvals?' + listParams.toString()).catch(() => ({ approvals: [] }));
-  const stillPending = curList.approvals && curList.approvals.some(a => a.id === state.selectedApprovalId);
-  if (!state.selectedApprovalId || !stillPending) {
+  // 校验当前选中的单据是否仍在「待处理」或「已处理」列表中（都查一次，不因列表类型切换把右侧详情清掉）
+  const [curPend, curDone] = await Promise.all([
+    api('/api/approvals?pending_only=1&filter=all&q=' + encodeURIComponent(state.search || '')).catch(() => ({ approvals: [] })),
+    api('/api/approvals?done_only=1&filter=all&q=' + encodeURIComponent(state.search || '')).catch(() => ({ approvals: [] })),
+  ]);
+  const inPend = (curPend.approvals || []).some(a => a.id === state.selectedApprovalId);
+  const inDone = (curDone.approvals || []).some(a => a.id === state.selectedApprovalId);
+  if (state.preferDoneOnNextRefresh) {
+    state.preferDoneOnNextRefresh = false;
+    const firstDone = (curDone.approvals || [])[0];
+    if (firstDone) {
+      state.selectedApprovalId = firstDone.id;
+      renderApprovalList(curPend.approvals || [], curDone.approvals || []);
+      await loadDetail(firstDone.id);
+      return;
+    }
+  }
+  if (!state.selectedApprovalId || (!inPend && !inDone)) {
     await autoSelectFirst();
   } else {
     await loadDetail(state.selectedApprovalId);
@@ -284,13 +296,20 @@ async function refreshAll() {
 }
 
 async function autoSelectFirst() {
-  const isBatch = state.filter === 'batch';
-  const params = new URLSearchParams({ pending_only: isBatch ? '0' : '1', filter: isBatch ? 'all' : (state.filter || 'all'), q: state.search || '' });
-  if (isBatch && state.runId) params.set('run_id', state.runId);
-  const list = await api('/api/approvals?' + params.toString());
-  if (list.approvals && list.approvals.length) {
-    state.selectedApprovalId = list.approvals[0].id;
-    renderApprovalList(list.approvals);
+  const [pendRes, doneRes] = await Promise.all([
+    api('/api/approvals?pending_only=1&filter=' + (state.filter || 'all') + '&q=' + encodeURIComponent(state.search || '')),
+    api('/api/approvals?done_only=1&filter=all&q=' + encodeURIComponent(state.search || '')).catch(() => ({ approvals: [] })),
+  ]);
+  const list = pendRes.approvals || [];
+  const dlist = doneRes.approvals || [];
+  renderApprovalList(list, dlist);
+  if (list.length) {
+    state.selectedApprovalId = list[0].id;
+    renderApprovalList(list, dlist);
+    await loadDetail(state.selectedApprovalId);
+  } else if (dlist.length) {
+    state.selectedApprovalId = dlist[0].id;
+    renderApprovalList(list, dlist);
     await loadDetail(state.selectedApprovalId);
   } else {
     state.selectedApprovalId = '';
@@ -385,11 +404,10 @@ function downloadReport() {
 }
 
 async function loadApprovals() {
-  const isBatch = state.filter === 'batch';
-  const params = new URLSearchParams({ pending_only: isBatch ? '0' : '1', filter: isBatch ? 'all' : state.filter, q: state.search });
-  if (isBatch && state.runId) params.set('run_id', state.runId);
-  const data = await api('/api/approvals?' + params.toString());
-  renderApprovalList(data.approvals || []);
+  const pPend = api('/api/approvals?' + new URLSearchParams({ pending_only: '1', filter: state.filter, q: state.search }));
+  const pDone = api('/api/approvals?' + new URLSearchParams({ done_only: '1', filter: state.filter, q: state.search })).catch(() => ({ approvals: [] }));
+  const [dPend, dDone] = await Promise.all([pPend, pDone]);
+  renderApprovalList(dPend.approvals || [], dDone.approvals || []);
 }
 
 // ---------------- 抓取范围与数量设置弹窗 ----------------
@@ -420,7 +438,7 @@ async function saveFetchConfig() {
     document.getElementById('fcScopeSelect').value = cfg.scope;
     document.getElementById('fcMaxCardsInput').value = cfg.max_cards;
     closeFetchConfigModal();
-    toast(`抓取设置已保存：${cfg.scope === 'history_done' ? '历史已处理单' : (cfg.scope === 'all_status' ? '不限状态' : '仅新审批中单')}，上限 ${cfg.max_cards} 张`, 3600);
+    toast(`抓取设置已保存：${cfg.scope === 'history_done' ? '历史已处理单' : '仅新审批中单'}，上限 ${cfg.max_cards} 张`, 3600);
     return true;
   } catch (e) {
     toast('保存失败：' + e.message, 4000);
@@ -448,11 +466,12 @@ function fmtAmt(v) {
   return (neg ? '-' : '') + grouped + (decPart !== undefined ? '.' + decPart : '');
 }
 
-function renderApprovalList(items) {
-  const box = document.getElementById('approvalList');
+function renderApprovalList(items, doneItems) {
+  const pendBox = document.getElementById('approvalList');
+  const doneBox = document.getElementById('doneApprovalList');
+  if (!pendBox) return;
   const rpaId = state.runnerSnap && state.runnerSnap.current_approval_id;
-  if (!items.length) { box.innerHTML = '<div class="empty-state" style="padding:35px">无符合条件的审批</div>'; return; }
-  box.innerHTML = items.map(a => {
+  const buildItemHtml = (a) => {
     const st = listStateOf(a);
     const isRpa = rpaId && rpaId === a.external_approval_id;
     const stRaw = String(a.submit_time || '').replace('T', ' ');
@@ -470,7 +489,21 @@ function renderApprovalList(items) {
         <span class="ap-status-pill ${st.code}" title="${esc(st.reason || '')}">${esc(st.label)}</span>
       </div>
     </div>`;
-  }).join('');
+  };
+  pendBox.innerHTML = items.length
+    ? items.map(buildItemHtml).join('')
+    : '<div class="empty-state" style="padding:18px 12px;font-size:12.5px">暂无待处理审批</div>';
+  const cPend = document.getElementById('pendingListCount');
+  if (cPend) cPend.textContent = items.length;
+
+  if (doneBox && Array.isArray(doneItems)) {
+    const ds = doneItems;
+    doneBox.innerHTML = ds.length
+      ? ds.map(buildItemHtml).join('')
+      : '<div class="empty-state" style="padding:14px 12px;font-size:12px;color:#94a3b8">暂无已处理单据（可在「抓取设置」选历史单核验）</div>';
+    const cDone = document.getElementById('doneListCount');
+    if (cDone) cDone.textContent = ds.length;
+  }
 }
 
 function listStateOf(a) {

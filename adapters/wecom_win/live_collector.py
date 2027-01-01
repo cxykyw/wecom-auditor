@@ -2841,7 +2841,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             _save_status(job_dir, st)
             return st
 
-        scope_norm = scope if scope in ("pending_only", "history_done", "all_status") else "pending_only"
+        scope_norm = scope if scope in ("pending_only", "history_done") else "pending_only"
         list_phase = "pending"  # 当前遍历的列表阶段："pending"（待处理）| "history"（已处理）
 
         # 若明确指定只抓「已处理」历史单，直接切到左侧「已处理」列表
@@ -3506,7 +3506,7 @@ def main():
     parser.add_argument("--interval", type=float, default=2.4)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--trigger", default="manual_fetch")
-    parser.add_argument("--scope", default="pending_only", choices=["pending_only", "history_done", "all_status"])
+    parser.add_argument("--scope", default="pending_only", choices=["pending_only", "history_done"])
     args = parser.parse_args()
     run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval, run_id=args.run_id, trigger=args.trigger, scope=args.scope)
 
