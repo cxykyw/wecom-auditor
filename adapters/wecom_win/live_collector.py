@@ -3085,6 +3085,55 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         shots_dir = job_dir / "shots"
         shots_dir.mkdir(parents=True, exist_ok=True)
 
+        def _get_history_list_rows_with_text() -> list[tuple[int, int, str]]:
+            """读取当前列表可见行：(cy, cx, 该卡片文本指纹)，严格按屏幕从上到下排序。
+            指纹由「标题行 + 日期 + 状态 + 金额」组成，不受滚动后 y 坐标变化影响。"""
+            out: list[tuple[int, int, str]] = []
+            rh_use = list_state.get("rh") or pending_list_rh
+            if rh_use:
+                try:
+                    r0 = win32gui.GetWindowRect(rh_use)
+                    _, nds = _read_detail_uia(rh_use, r0[0], r0[1])
+                    st_nodes = [
+                        n for n in nds
+                        if (n.get("name") or "").strip() in ("已通过", "已同意", "已驳回", "已撤回", "审批中", "已完成")
+                        and _has_rect(n.get("rect") or [])
+                    ]
+                    st_nodes.sort(key=lambda n: n["rect"][1])
+                    date_nodes = [n for n in nds if re.fullmatch(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}", (n.get("name") or "").strip()) and _has_rect(n.get("rect") or [])]
+                    money_nodes = [n for n in nds if "金额" in (n.get("name") or "") and any(ch.isdigit() for ch in (n.get("name") or "")) and _has_rect(n.get("rect") or [])]
+                    text_nodes = [n for n in nds if (n.get("name") or "") and not (n.get("name") or "").strip().startswith(("付款", "费用", "金额")) and len(n.get("name") or "") >= 4 and _has_rect(n.get("rect") or [])]
+                    for i, sn in enumerate(st_nodes):
+                        y_top = sn["rect"][1]
+                        y_bot = st_nodes[i + 1]["rect"][1] if i + 1 < len(st_nodes) else y_top + 220
+                        dt_txt = next(((d.get("name") or "") for d in date_nodes if y_top <= d["rect"][1] < y_bot), "")
+                        mn_txt = next(((m.get("name") or "") for m in money_nodes if y_top <= m["rect"][1] < y_bot), "")
+                        # 同行标题前 16 字作为辅助指纹，避免两单同状态同金额同日时重复
+                        title_txt = next(((t.get("name") or "")[:20] for t in text_nodes if abs(t["rect"][1] - y_top) <= 4), "")
+                        fp_row = f"{title_txt}|{sn.get('name')}|{dt_txt}|{mn_txt}"
+                        cy_abs = int(round(r0[1] + (sn["rect"][1] + sn["rect"][3]) / 2))
+                        cx_abs = int(round(r0[0] + max(50, sn["rect"][0] - 40)))
+                        if (r0[1] + 95) <= cy_abs <= (r0[3] - 30):
+                            if not out or abs(out[-1][0] - cy_abs) >= 35:
+                                out.append((cy_abs, cx_abs, fp_row))
+                except Exception:
+                    pass
+            if not out:
+                for (cy_r, cx_r) in _get_pending_rows(allow_all_status=True):
+                    out.append((cy_r, cx_r, f"y:{cy_r}"))
+            return out
+
+        # 历史模式严格顺序游标状态：last_done_fp = 上一张已抓取单据在列表中的行指纹（只点它正下方的下一行）
+        history_anchor_fp = ""
+        history_seen_fps: set[str] = set()
+        try:
+            _init_vis = _get_history_list_rows_with_text()
+            if _init_vis:
+                history_anchor_fp = _init_vis[0][2]
+                history_seen_fps.add(history_anchor_fp)
+        except Exception:
+            pass
+
         # 只抓「审批中」：直接遍历官方「待处理」列表对应的详情序列。
         # 详情页在「待处理」模式下用底部「>」依次遍历未完结待审单（已通过/驳回不在其中）。
         # 每次操作锁定同一个 detail_hwnd 句柄，截图与 UIA 都只从这个句柄读取，并做编号一致性校验。
@@ -3102,7 +3151,11 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         while len(catalog) < max_cards and scanned_pages < max_scanned_pages:
             guard()
             if not win32gui.IsWindow(detail_hwnd):
-                # 详情窗口被外部关闭，则从官方待处理列表重新点开第一行未处理的单据
+                # 详情窗口被外部关闭：历史模式直接回列表按顺序打开下一行；待处理模式重新点开第一行未处理单据
+                if list_phase == "history":
+                    if _fallback_open_history_row_from_list():
+                        continue
+                    break
                 if pending_list_rh:
                     p_rows = _get_pending_rows()
                     if not p_rows:
@@ -3145,7 +3198,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             # 历史列表阶段：遇到本次已抓编号（回绕）才停；否则无论库里有没有、是什么状态都纳入复核抓取
             if list_phase == "history":
                 if ext_id0 in catalog:
-                    action, reason = "stop", f"单据 {ext_id0} 本次已采集过（历史列表遍历回绕），结束本列表抓取"
+                    action, reason = "advance_history", f"当前详情单据 {ext_id0} 本次已采集过，直接顺移至下一行"
                 else:
                     action, reason = "capture", f"历史单据 {ext_id0}（状态：{status0 or '未知'}）纳入复核抓取"
             else:
@@ -3196,66 +3249,49 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 reached_list_end = True
                 return True
 
-            def _get_history_list_rows_with_text() -> list[tuple[int, int, str]]:
-                """读取「已处理」列表当前可见行：(cy, cx, 该卡片文本摘要)，按屏幕从上到下排序。"""
-                out: list[tuple[int, int, str]] = []
-                rh_use = list_state.get("rh") or pending_list_rh
-                if rh_use:
-                    try:
-                        r0 = win32gui.GetWindowRect(rh_use)
-                        _, nds = _read_detail_uia(rh_use, r0[0], r0[1])
-                        # 按「金额：」节点划分卡片边界（每张卡片最后一行是金额），取每张卡片的状态行 y 坐标
-                        st_nodes = [n for n in nds if (n.get("name") or "").strip() in ("已通过", "已同意", "已驳回", "已撤回", "审批中", "已完成") and _has_rect(n.get("rect") or [])]
-                        st_nodes.sort(key=lambda n: n["rect"][1])
-                        # 收集日期行辅助生成行指纹
-                        date_nodes = [n for n in nds if re.fullmatch(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}", (n.get("name") or "").strip()) and _has_rect(n.get("rect") or [])]
-                        money_nodes = [n for n in nds if "金额" in (n.get("name") or "") and any(ch.isdigit() for ch in (n.get("name") or "")) and _has_rect(n.get("rect") or [])]
-                        for i, sn in enumerate(st_nodes):
-                            y_top = sn["rect"][1]
-                            y_bot = st_nodes[i + 1]["rect"][1] if i + 1 < len(st_nodes) else y_top + 220
-                            dt_txt = next(((d.get("name") or "") for d in date_nodes if y_top <= d["rect"][1] < y_bot), "")
-                            mn_txt = next(((m.get("name") or "") for m in money_nodes if y_top <= m["rect"][1] < y_bot), "")
-                            fp_row = f"{sn.get('name')}|{dt_txt}|{mn_txt}"
-                            cy_abs = int(round(r0[1] + (sn["rect"][1] + sn["rect"][3]) / 2))
-                            cx_abs = int(round(r0[0] + max(50, sn["rect"][0] - 40)))
-                            # 排除超出当前可见渲染区上下边缘的行
-                            if (r0[1] + 95) <= cy_abs <= (r0[3] - 30):
-                                if not out or abs(out[-1][0] - cy_abs) >= 35:
-                                    out.append((cy_abs, cx_abs, fp_row))
-                    except Exception:
-                        pass
-                if not out:
-                    for (cy_r, cx_r) in _get_pending_rows(allow_all_status=True):
-                        out.append((cy_r, cx_r, f"y:{cy_r}"))
-                return out
-
-            # 记录历史模式「已点击尝试过的列表行指纹」（避免在同一次列表遍历里反复点同一行）
-            tried_row_fps: set[str] = set()
-
             def _fallback_open_history_row_from_list() -> bool:
-                """历史模式专用：回「已处理」列表，点选尚未在本次 catalog 中、且未尝试过的行；
-                当前可见行都试过但仍未凑满数量时，自动向下滚动列表加载更早的历史单据（到底滚不动才结束）。"""
-                nonlocal detail_hwnd, rh
-                for scroll_round in range(15):
+                """严格按列表顺序抓取下一行：只点「上一张已抓行（锚点）正下方」的那一行。
+
+                - 绝不回点上一行、绝不把屏幕顶部的行重开一遍；
+                - 锚点不在当前屏幕时向下滚动列表直到锚点出现；
+                - 点击后若发现详情编号已抓过（极小概率列表刷新导致），直接标记该指纹已见并继续顺移下一行。
+                """
+                nonlocal detail_hwnd, rh, history_anchor_fp
+                for scroll_round in range(20):
                     guard()
-                    # 把主窗口带到前台（若详情弹窗盖住列表，先最小化/关闭非必要的遮挡详情窗以便点击列表）
                     try:
                         _user32().ShowWindow(main_hwnd, 9)
                         _user32().SetForegroundWindow(main_hwnd)
                     except Exception:
                         pass
-                    time.sleep(0.9)
-                    rows_all = _get_history_list_rows_with_text()
-                    if not rows_all:
+                    time.sleep(0.8)
+                    vis = _get_history_list_rows_with_text()
+                    if not vis:
                         return False
-                    # 优先点「未尝试过 且 不在 catalog 中」的行
-                    candidates = [(cy_r, cx_r, fp_r) for (cy_r, cx_r, fp_r) in rows_all if fp_r not in tried_row_fps]
-                    for (cy_r, cx_r, fp_r) in candidates:
-                        guard()
-                        tried_row_fps.add(fp_r)
+
+                    next_candidate = None
+                    fps_visible = [r[2] for r in vis]
+                    # 1) 锚点在当前屏幕：只取它正下方那一行（若正下方那行指纹已见过则继续往下顺延到未见行）
+                    if history_anchor_fp and history_anchor_fp in fps_visible:
+                        idx_a = fps_visible.index(history_anchor_fp)
+                        for cand in vis[idx_a + 1:]:
+                            if cand[2] not in history_seen_fps:
+                                next_candidate = cand
+                                break
+                    else:
+                        # 2) 锚点不在当前屏：先看屏幕里有没有「首个未见过的新行」（通常在锚点下方刚滚进来的新行）
+                        for cand in vis:
+                            if cand[2] not in history_seen_fps:
+                                next_candidate = cand
+                                break
+
+                    if next_candidate is not None:
+                        cy_r, cx_r, fp_r = next_candidate
+                        history_seen_fps.add(fp_r)
+                        heartbeat(f"按顺序点开列表第 {len(catalog) + 1} 张单据…")
                         _smart_click_screen(cx_r, cy_r, None, main_hwnd)
-                        for _ in range(12):
-                            time.sleep(0.5)
+                        for _ in range(14):
+                            time.sleep(0.45)
                             cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
                             if not cefs:
                                 continue
@@ -3270,37 +3306,47 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                             nid_c2 = extract_approval_no(nd_c2, ft_c2)
                             if nid_c2 and _looks_like_approval_detail(ft_c2, nd_c2, nid_c2):
                                 if nid_c2 in catalog:
-                                    break  # 这张已抓过，试下一行候选
-                                # 找到新单：关闭其它详情弹窗，锁定新弹窗句柄
+                                    # 万一详情编号已抓过，更新锚点到这一行并继续顺移下一行（绝不重抓）
+                                    history_anchor_fp = fp_r
+                                    break
+                                # 新单打开成功：更新锚点为刚点开的这一行，保证下一轮回列表只点它下面那行！
+                                history_anchor_fp = fp_r
                                 for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
                                     if old_h != cand_dh:
                                         _user32().PostMessageW(old_h, 0x0010, 0, 0)
                                 detail_hwnd = cand_dh
                                 rh = rh_c2
                                 detail_hwnds_to_close.add(detail_hwnd)
-                                time.sleep(1.4)
+                                time.sleep(1.2)
                                 return True
+                        # 本行点开失败或已抓过，继续循环处理下一候选行
+                        continue
 
-                    # 本轮可见行都试过了还没找到新单 -> 向下滚动「已处理」列表加载更早的历史单据
-                    im_before = _print_window(main_hwnd).crop((210, 160, 700, 560)).tobytes()
-                    _wheel_at_screen_point(cx_r if 'cx_r' in locals() else 300, cy_r if 'cy_r' in locals() else 350, -480)
-                    time.sleep(1.5)
-                    im_after = _print_window(main_hwnd).crop((210, 160, 700, 560)).tobytes()
-                    new_rows = _get_history_list_rows_with_text()
-                    untried_after = [r for r in new_rows if r[2] not in tried_row_fps]
-                    if im_before == im_after and not untried_after:
-                        # 列表画面完全没动且没有新行 -> 真正到底了
-                        return False
-                    if not untried_after and scroll_round >= 6:
-                        return False
+                    # 3) 当前屏在锚点下方没有新行 -> 向下滚动列表加载更下面的单据
+                    anchor_y = None
+                    if history_anchor_fp in fps_visible:
+                        anchor_y = next(r[0] for r in vis if r[2] == history_anchor_fp)
+                    scroll_point_x = vis[-1][1] if vis else 300
+                    scroll_point_y = int((anchor_y or vis[-1][0]) + 40)
+                    scroll_point_y = min(scroll_point_y, 560)
+                    im_before = _print_window(main_hwnd).crop((210, 150, 700, 560)).tobytes()
+                    _wheel_at_screen_point(scroll_point_x, scroll_point_y, -360)
+                    time.sleep(1.4)
+                    im_after = _print_window(main_hwnd).crop((210, 150, 700, 560)).tobytes()
+                    if im_before == im_after and scroll_round >= 2:
+                        # 画面完全滚不动，且没有未见过的新行 -> 真正到底
+                        vis_after = _get_history_list_rows_with_text()
+                        if not any(r[2] not in history_seen_fps for r in vis_after):
+                            return False
                 return False
 
+            if action == "advance_history":
+                if _fallback_open_history_row_from_list():
+                    continue
+                st["message"] = f"已遍历完「已处理」列表（本次共采集 {len(catalog)} 张单据）"
+                break
+
             if action == "stop":
-                if list_phase == "history":
-                    # 历史列表回绕/到底
-                    st["message"] = f"{reason}（本次共采集 {len(catalog)} 张单据）"
-                    heartbeat(st["message"])
-                    break
                 # 官方待处理列表模式下：若官方页签显示还有待审数量未覆盖，继续翻完待处理列表，防止漏掉夹在中间的已抓单之后的新单
                 if official_pending_total and len(seen_pending_in_official) < official_pending_total:
                     heartbeat(f"单据 {ext_id0} 已抓取过，继续检查官方待处理列表后续项（已见 {len(seen_pending_in_official)}/{official_pending_total}）…")
@@ -3364,6 +3410,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 new_sig = _visible_anchor_y(nd_e)
                 if prev_sig is not None and new_sig == prev_sig and stagnant >= 2:
                     break
+            # 若因窗口被外部关闭触发重新打开（待处理列表第 1 行重开），且打开的是已抓过的单，走游标推进而不是循环卡死
             # 仅合并与 ext_id0 编号一致的快照（彻底防止串单）
             valid_snaps = [p for p in snaps if (p.get("external_approval_id") or "") in ("", ext_id0)]
             parsed = merge_parsed_snapshots(valid_snaps) if valid_snaps else parse_windows_detail(nd_now, ft_now)
