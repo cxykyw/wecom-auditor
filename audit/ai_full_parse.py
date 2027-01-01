@@ -706,10 +706,34 @@ class PureAIParser:
                                 "说明": "以上为该 PDF 全文逐页提取的全部订单去重明细（不受只渲染前8页看图限制，同一订单号全局只计一次）",
                             })
                 elif n.format in ("xlsx", "docx", "txt", "csv") and not is_arch(rel) and doc and doc.full_text:
-                    # 文本类附件直接给 AI 原始文本（不经过本地字段候选提取），限制单文档长度避免超长。
                     short_name = rel.split("/")[-1].split("\\")[-1]
-                    if len((doc.full_text or "").strip()) >= 30:
-                        text_docs.append({"name": short_name, "text": doc.full_text[:4500]})
+                    text_payload = doc.full_text
+                    if n.format == "xlsx" and n.storage_path and Path(n.storage_path).is_file():
+                        # Excel 若有 AutoFilter 筛选隐藏行，给纯 AI 也只提供可见行数据 + 筛选提示，避免把筛掉的行算进去
+                        try:
+                            from openpyxl import load_workbook
+
+                            wb_vis = load_workbook(n.storage_path, data_only=False)
+                            vis_lines = []
+                            has_hidden_any = False
+                            for ws in wb_vis.worksheets:
+                                h_rows = [r for r in range(1, int(ws.max_row or 0) + 1) if ws.row_dimensions[r].hidden]
+                                if h_rows:
+                                    has_hidden_any = True
+                                vis_lines.append(f"【工作表：{ws.title}】（共隐藏{len(h_rows)}行未筛中数据，以下仅列筛选后可见行）")
+                                for r in range(1, int(ws.max_row or 0) + 1):
+                                    if ws.row_dimensions[r].hidden:
+                                        continue
+                                    row_str = " ".join(str(ws.cell(r, c).value) for c in range(1, int(ws.max_column or 0) + 1) if ws.cell(r, c).value is not None)
+                                    if row_str.strip():
+                                        vis_lines.append(row_str)
+                            wb_vis.close()
+                            if has_hidden_any:
+                                text_payload = "【重要提示：该表格已做筛选，申请人仅报销筛选后可见行，隐藏行已剔除，禁止把隐藏行计入合计】\n" + "\n".join(vis_lines)
+                        except Exception:
+                            pass
+                    if len((text_payload or "").strip()) >= 30:
+                        text_docs.append({"name": short_name, "text": text_payload[:4500]})
 
             # 并发起始渲染 PDF 页图（pdftoppm 本地渲染秒级完成）
             if pdf_items:

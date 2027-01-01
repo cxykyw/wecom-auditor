@@ -136,14 +136,27 @@ def is_trip_hit(txt: str, name: str) -> bool:
     return ("行程单" in (name or "")) or ("ITINERARY" in txt) or ("用车记录" in txt)
 
 
+def _is_row_hidden(ws, r: int) -> bool:
+    """判断该行是否因筛选/手动隐藏而被 Excel 隐藏（AutoFilter 筛掉的行 hidden=True）。"""
+    try:
+        return bool(ws.row_dimensions[r].hidden)
+    except Exception:
+        return False
+
+
 def _eval_sum_formula(formula: str, ws, _num_fn, _is_form_fn, depth: int = 0) -> Decimal | None:
-    """直接解析 =SUM(F3:F6) / =SUBTOTAL(9,I2:I95) / =F3+F4 公式区间求真实值，绝不依赖 data_only 缓存值（导出Excel常无缓存）。"""
+    """直接解析 =SUM(F3:F6) / =SUBTOTAL(9,I2:I95) 等公式求真实值。
+
+    Excel 语义严格遵循：
+    - SUBTOTAL(9/109, ...) 只统计【未隐藏（可见）行】（SUBTOTAL 的设计初衷就是筛选后求可见行合计）；
+    - SUM 对普通公式按 Excel 原语义统计全部行，但规则层在挑选明细合计时优先参考 SUBTOTAL 与可见明细。
+    """
     if depth > 4 or not isinstance(formula, str) or not formula.startswith("="):
         return None
     f = formula[1:].strip()
     fu = f.upper()
-    # SUBTOTAL(9, 区间) 与 SUM(区间)：提取括号内第一个区间参数
-    m_rng = re.search(r"(?:SUM|SUBTOTAL)\s*\(\s*(?:9\s*,\s*)?(\$?[A-Z]{1,2}\$?\d+)(?:\s*:\s*(\$?[A-Z]{1,2}\$?\d+))?", fu)
+    is_sub = "SUBTOTAL(" in fu
+    m_rng = re.search(r"(?:SUM|SUBTOTAL)\s*\(\s*(?:9\s*,\s*|109\s*,\s*)?(\$?[A-Z]{1,2}\$?\d+)(?:\s*:\s*(\$?[A-Z]{1,2}\$?\d+))?", fu)
     if m_rng:
         from openpyxl.utils.cell import coordinate_to_tuple
 
@@ -152,8 +165,10 @@ def _eval_sum_formula(formula: str, ws, _num_fn, _is_form_fn, depth: int = 0) ->
         r1, col1 = coordinate_to_tuple(c1)
         r2, col2 = coordinate_to_tuple(c2)
         total = Decimal("0.00")
-        # 区间内跳过公式单元格，防止小计套小计重复累加
         for rr in range(min(r1, r2), max(r1, r2) + 1):
+            # SUBTOTAL 严格跳过筛选隐藏行
+            if is_sub and _is_row_hidden(ws, rr):
+                continue
             for cc in range(min(col1, col2), max(col1, col2) + 1):
                 cv = ws.cell(rr, cc).value
                 if _is_form_fn(cv):
@@ -230,26 +245,37 @@ def extract_excel_sheet_totals(xlsx_path: str | Path) -> dict[str, Any]:
                     break
             if not sub_col:
                 continue
+            # 判断该列主合计是否来自 SUBTOTAL（如果 SUBTOTAL 可见行求和已经有清晰结果，优先采用）
+            sub_val_calc = _cell_val(r, sub_col)
             # 往下最多 6 行找「连续附加项 + 最后一行总计」
             add_items: list[Decimal] = []
             last_val: Decimal | None = None
             for rr in range(r + 1, min(max_r, r + 7) + 1):
+                if _is_row_hidden(ws_f, rr):
+                    continue  # 跳过筛选隐藏行
                 nv = _cell_val(rr, sub_col)
                 if nv is None:
-                    has_any = any(ws_f.cell(rr, cc).value not in (None, "") for cc in range(1, max_c + 1))
+                    has_any = any(ws_f.cell(rr, cc).value not in (None, "") for cc in range(1, max_c + 1) if not _is_row_hidden(ws_f, rr))
                     if not has_any:
                         break
                     continue
-                has_next_num = any(_cell_val(rrr, sub_col) is not None for rrr in range(rr + 1, min(max_r, r + 7) + 1))
+                has_next_num = any((_cell_val(rrr, sub_col) is not None and not _is_row_hidden(ws_f, rrr)) for rrr in range(rr + 1, min(max_r, r + 7) + 1))
                 if has_next_num:
                     add_items.append(nv)
                 else:
                     last_val = nv
                     break
+            # 如果最后一行总计 > 上方「小计 + 附加项」正常数值（如小计缓存为未筛选前的脏值，而最后一行写的是可见行总和），优先信任手填总计；
+            # 若无明确总计行但 SUBTOTAL 已算出可见行合计，则用 SUBTOTAL 可见行合计作为主表小计+附加项口径
+            chosen_sub = None
             if last_val is not None and add_items and last_val >= max(add_items):
-                all_cands.append((ws_f.title, last_val, "主表小计+附加项合计"))
-                if subtotal_plus_add_total is None or last_val > subtotal_plus_add_total:
-                    subtotal_plus_add_total = last_val
+                chosen_sub = last_val
+            elif sub_val_calc is not None and sub_val_calc > 0 and not add_items:
+                chosen_sub = sub_val_calc
+            if chosen_sub is not None:
+                all_cands.append((ws_f.title, chosen_sub, "主表小计+附加项合计"))
+                if subtotal_plus_add_total is None or chosen_sub > subtotal_plus_add_total:
+                    subtotal_plus_add_total = chosen_sub
 
         # 2) 分段合计公式（SUM/SUBTOTAL）：计算真实值，排除属于「主表小计+附加项」结构的中间小计
         sum_formulas: list[tuple[int, int, Decimal]] = []
@@ -275,8 +301,8 @@ def extract_excel_sheet_totals(xlsx_path: str | Path) -> dict[str, Any]:
                         and "SUBSTITUTE" not in str(ws_f.cell(r, cc).value).upper()
                         for cc in range(1, max_c + 1)
                     )
-                    # 上方紧邻明细行数
-                    above_nums = sum(1 for rr in range(max(1, r - 15), r) if _num(ws_f.cell(rr, c).value) is not None and Decimal("0") < _num(ws_f.cell(rr, c).value) < Decimal("100000"))
+                    # 上方紧邻【未隐藏】明细行数
+                    above_nums = sum(1 for rr in range(max(1, r - 15), r) if not _is_row_hidden(ws_f, rr) and _num(ws_f.cell(rr, c).value) is not None and Decimal("0") < _num(ws_f.cell(rr, c).value) < Decimal("100000"))
                     if has_total_label_same_row or above_nums >= 2:
                         sum_formulas.append((r, c, val))
 
@@ -315,7 +341,7 @@ def extract_excel_sheet_totals(xlsx_path: str | Path) -> dict[str, Any]:
         elif explicit_totals:
             primary = explicit_totals[0]
         else:
-            # 没有公式也没有合计标签时，按金额列表头列数值求和（排除总计行）
+            # 没有公式也没有合计标签时，按金额列表头列【可见行】数值求和（排除隐藏行与总计行）
             primary = None
             for c in range(1, max_c + 1):
                 h = str(ws_f.cell(1, c).value or "") + str(ws_f.cell(2, c).value or "")
@@ -323,6 +349,8 @@ def extract_excel_sheet_totals(xlsx_path: str | Path) -> dict[str, Any]:
                     continue
                 vals = []
                 for r in range(3 if str(ws_f.cell(2, c).value or "").strip() else 2, max_r + 1):
+                    if _is_row_hidden(ws_f, r):
+                        continue  # 跳过筛选隐藏行
                     v_raw = ws_f.cell(r, c).value
                     if isinstance(v_raw, str) and ("SUBTOTAL" in v_raw.upper() or "SUM(" in v_raw.upper()):
                         continue

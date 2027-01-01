@@ -59,6 +59,9 @@ def _analyze_sheet(ws) -> dict[str, Any]:
     explicit_totals: list[dict[str, Any]] = []
     total_rows: set[int] = set()
     for r in range(1, max_row + 1):
+        if bool(ws.row_dimensions[r].hidden):
+            total_rows.add(r)  # 隐藏行不计入显式合计、也不计入金额列明细求和
+            continue
         row_vals = [ws.cell(r, c).value for c in range(1, max_col + 1)]
         labels = [v for v in row_vals if _is_total_label(v)]
         if not labels:
@@ -106,6 +109,8 @@ def _analyze_sheet(ws) -> dict[str, Any]:
 
     non_empty_rows = 0
     for r in range(1, max_row + 1):
+        if ws.row_dimensions[r].hidden:
+            continue
         if any(ws.cell(r, c).value not in (None, "") for c in range(1, max_col + 1)):
             non_empty_rows += 1
     try:

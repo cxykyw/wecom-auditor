@@ -164,3 +164,32 @@ def test_partial_invoice_with_matching_list_returns_review_not_mismatch(tmp_path
 
 def fmt_s(d: Decimal) -> str:
     return f"{d:.2f}"
+
+
+def test_filtered_hidden_rows_are_excluded_from_excel_totals(tmp_path):
+    """Excel AutoFilter 隐藏行（如筛选某供应商后剩余3行各80元，SUBTOTAL(9,M2:M37)）必须只按可见行求和，不能把隐藏行算进去。"""
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "物流表"
+    ws["M1"] = "业务费用金额"
+    # 第 2~37 行：大部分隐藏，只有 3 行各 80 可见
+    for r in range(2, 38):
+        ws.cell(r, 13).value = 500  # 隐藏行大单金额
+        ws.row_dimensions[r].hidden = True
+    for r_vis in (2, 10, 12):
+        ws.cell(r_vis, 13).value = 80
+        ws.row_dimensions[r_vis].hidden = False
+    ws["L38"] = "合计"
+    ws["M38"] = "=SUBTOTAL(9,M2:M37)"
+
+    # 第二个文件：9 行隐藏 + 9 行可见，显式公式无 SUBTOTAL 但明细求和也只算可见行
+    p = tmp_path / "筛选测试.xlsx"
+    wb.save(p)
+
+    from audit.payment_voucher import extract_excel_sheet_totals
+    info = extract_excel_sheet_totals(p)
+    vals = [s["primary"] for s in info["sheets"] if s["primary"]]
+    assert "240.00" in vals  # 只算 3*80=240，绝不算隐藏的 33*500
+

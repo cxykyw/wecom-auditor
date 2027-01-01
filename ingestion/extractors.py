@@ -409,6 +409,9 @@ def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
         headers: dict[int, str] = {}
         formula_totals: list[tuple[str, float]] = []
         for r_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
+            # 关键：AutoFilter 筛选隐藏的行（hidden=True）不参与明细列数值汇总
+            # （Excel SUBTOTAL 按可见行求和，不能把筛选掉的未匹配行也加进去，否则清单总额虚高）
+            row_hidden = bool(ws.row_dimensions[r_idx].hidden)
             vals = []
             for c_idx, cell in enumerate(row, start=1):
                 v = cell.value
@@ -420,26 +423,43 @@ def _xlsx_doc(path: Path) -> tuple[list[dict], list[Path], str]:
                     "text": str(v),
                     "confidence": 1.0,
                     "bbox": [],
-                    "locator": f"工作表「{ws.title}」单元格 {coord}",
+                    "locator": f"工作表「{ws.title}」单元格 {coord}" + ("（筛选隐藏行，不计入求和）" if row_hidden else ""),
                 })
                 # 表头可能在第 1~3 行（有标题合并行时）
                 if r_idx <= 4 and isinstance(v, str):
                     for kw in ("金额", "小计", "价税合计", "合计"):
                         if kw in v and c_idx not in headers:
                             headers[c_idx] = kw
+                if row_hidden:
+                    continue  # 隐藏行不进 numeric_cols / formula_totals 汇总，但保留在 rows 供全表留档查看
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     numeric_cols.setdefault(c_idx, []).append((r_idx, float(v)))
-                elif isinstance(v, str) and v.upper().startswith("=SUM("):
-                    cached = ws_v.cell(r_idx, c_idx).value
-                    if isinstance(cached, (int, float)) and not isinstance(cached, bool):
-                        # 只收集所在行或左邻标签带“合计/总计”语义的 SUM 公式，排除中间小计重复加总
-                        # 注意：只统计纯文本标签（排除其他列的中文大写转换公式，如 =SUBSTITUTE(... "零")）
+                elif isinstance(v, str) and ("=SUM(" in v.upper() or "=SUBTOTAL(" in v.upper()):
+                    # SUBTOTAL 直接对可见行实算（不依赖缓存值，导出表缓存常为未筛选前的全量值）；SUM 优先缓存兜底
+                    is_sub = "=SUBTOTAL(" in v.upper()
+                    val_calc = None
+                    if is_sub:
+                        from audit.payment_voucher import _eval_sum_formula
+                        from decimal import Decimal as _Dec
+
+                        dv = _eval_sum_formula(
+                            v, ws,
+                            lambda x: (_Dec(str(x)) if isinstance(x, (int, float)) and not isinstance(x, bool) else (parse_money(x) if isinstance(x, str) and not x.startswith("=") else None)),
+                            lambda x: isinstance(x, str) and x.startswith("="),
+                        )
+                        if dv is not None:
+                            val_calc = float(dv)
+                    if val_calc is None:
+                        cached = ws_v.cell(r_idx, c_idx).value
+                        if isinstance(cached, (int, float)) and not isinstance(cached, bool):
+                            val_calc = float(cached)
+                    if val_calc is not None and val_calc > 0:
                         row_labels = "".join(
                             str(c.value) for c in ws[r_idx]
                             if c.value is not None and not (isinstance(c.value, str) and c.value.startswith("="))
                         ).replace(" ", "").replace("　", "")
-                        if "合计" in row_labels or "总计" in row_labels:
-                            formula_totals.append((coord, float(cached)))
+                        if "合计" in row_labels or "总计" in row_labels or "小计" in row_labels or is_sub:
+                            formula_totals.append((coord, val_calc))
                 elif isinstance(v, str) and v.startswith("=") and re.fullmatch(r"=[0-9\.\+\-\*/\(\)\s]+", v):
                     # 报销明细常见的逐项加法公式：如 =305+195、=950+1454+215，按算术求值计入金额列明细
                     try:
