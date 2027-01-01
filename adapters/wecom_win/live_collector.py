@@ -258,10 +258,17 @@ def match_cached_attachment_strict(
         return None, "附件名为空"
     want_stem = _norm_attachment_stem(fname)
     ext = Path(fname).suffix.lower()
-    is_trunc = ("…" in fname or "..." in fname)
+    # 截断判定：除了带省略号外，若去掉扩展名后极短（如被截断只剩尾巴「36).xlsx」「0819.pdf」）也按截断处理，
+    # 避免把别的单据同尾缀文件（如 EB_财务...36).xlsx）当成同名原件错配给本单！
+    is_short_tail = bool(re.fullmatch(r"\d{1,4}\)?", want_stem)) or (len(want_stem) <= 4 and want_stem.isdigit())
+    is_trunc = ("…" in fname or "..." in fname or is_short_tail)
+    if is_short_tail:
+        # 仅保留后缀匹配：trunc_prefix 置空表示只按尾缀名后缀/扩展名+大小+时间匹配，不做前缀约束
+        trunc_suffix = fname.lower()
+        parts = ["", fname.lower()]
     # 若名称被省略号截断（形如 前缀…后缀 或 前缀… 或 …后缀），拆出前后缀用于包含匹配
     trunc_prefix, trunc_suffix = "", ""
-    if is_trunc:
+    if is_trunc and not is_short_tail:
         parts = re.split(r"…|\.\.\.", fname)
         trunc_prefix = parts[0].strip().lower()
         trunc_suffix = (parts[-1].strip().lower() if len(parts) > 1 and parts[-1].strip() else "")
@@ -300,10 +307,15 @@ def match_cached_attachment_strict(
             continue
         if is_trunc:
             cand_full = p.name.lower()
-            if trunc_prefix and not cand_full.startswith(trunc_prefix):
-                continue
-            if trunc_suffix and not cand_full.endswith(trunc_suffix):
-                continue
+            if is_short_tail:
+                # 短尾巴截断（如 36).xlsx）：候选文件名必须以完整片段（如 36).xlsx）结尾
+                if not cand_full.endswith(fname.lower()):
+                    continue
+            else:
+                if trunc_prefix and not cand_full.startswith(trunc_prefix):
+                    continue
+                if trunc_suffix and not cand_full.endswith(trunc_suffix):
+                    continue
         else:
             if (ext and p.suffix.lower() != ext) or _norm_attachment_stem(p.name) != want_stem:
                 continue
@@ -1722,6 +1734,22 @@ def _bring_attachment_to_safe_band(dh: int, decl_name: str, guard, lo: int = 115
     return nodes, None, rh
 
 
+def _find_saved_target_file(target_path: Path) -> Path | None:
+    """查找另存对话框实际落盘的文件（兼容 Windows 自动补扩展名导致 xxx.xlsX 存成 xxx.xlsX.xlsx 的情况）。"""
+    try:
+        if target_path.exists() and target_path.stat().st_size > 0:
+            return target_path
+        # 兼容系统自动追加扩展名：查找目录下文件名以 target_path.name 开头且多一段扩展名的文件
+        parent = target_path.parent
+        if parent.is_dir():
+            cands = [f for f in parent.glob(target_path.name + ".*") if f.is_file() and f.stat().st_size > 0]
+            if len(cands) == 1:
+                return cands[0]
+    except OSError:
+        pass
+    return None
+
+
 def _save_via_dialog(target_path: Path, timeout_sec: float = 20.0) -> bool:
     """处理系统「另存为」对话框（绝对路径写文件名框 + 点保存），直存到项目目录，自动处理错误弹窗与取消清理。"""
     import win32gui
@@ -1792,18 +1820,41 @@ def _save_via_dialog(target_path: Path, timeout_sec: float = 20.0) -> bool:
                         user32.PostMessageW(dlg, 0x0111, 1, 0)
                     handled[dlg] = time.time()
 
-        if target_path.exists() and target_path.stat().st_size > 0:
-            s1 = target_path.stat().st_size
+        real_fp = _find_saved_target_file(target_path)
+        if real_fp is not None:
+            s1 = real_fp.stat().st_size
             time.sleep(0.8)
-            s2 = target_path.stat().st_size
+            s2 = real_fp.stat().st_size
             rem = []
             win32gui.EnumWindows(
                 lambda h, a: (a.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770" and "另存" in win32gui.GetWindowText(h) else None) or True,
                 rem,
             )
-            # 文件大小稳定且另存窗口已关闭（或只剩单个文件另存时窗口已消失）即认为成功
+            # 文件大小稳定且另存窗口已关闭（或已不在可见列表）即认为成功
             if s1 == s2 and s2 > 0 and not any(h not in handled for h in rem):
+                if real_fp != target_path:
+                    try:
+                        os.replace(real_fp, target_path)
+                    except OSError:
+                        pass
                 return True
+
+    # 超时兜底：另存窗口在超时时已把文件写入完成，只要文件大小稳定即视为成功
+    real_fp = _find_saved_target_file(target_path)
+    if real_fp is not None:
+        try:
+            s1 = real_fp.stat().st_size
+            time.sleep(1.0)
+            s2 = real_fp.stat().st_size
+            if s1 == s2 and s2 > 0:
+                if real_fp != target_path:
+                    try:
+                        os.replace(real_fp, target_path)
+                    except OSError:
+                        return True
+                return True
+        except OSError:
+            pass
 
     # 超时安全清理：先关掉错误提示弹窗，再点「取消」关闭另存对话框，确保不残留任何弹窗
     dlgs = []
@@ -2359,68 +2410,155 @@ def _enqueue_live_prewarm(entry: dict, job_dir: Path):
     _PREWARM_Q.put({"files": files})
 
 
-def _switch_to_processed_menu(main_hwnd: int, ocr, tess_dir: str, guard, heartbeat) -> bool:
-    """在审批应用内把左侧菜单从「待处理」切换到「已处理」（用于抓取历史已审批完的单据）。"""
-    # 先通过原生 UIA 精确找左侧菜单「已处理」TextControl（不吃缩放/分辨率影响，绝不点到其它标签）
+def _click_screen_abs_in_main(main_hwnd: int, rel_x: int, rel_y: int):
+    """点击主窗口内相对坐标（相对窗口左上角）：先激活前台，再物理点击屏幕绝对坐标，对 WebView2/CEF 都生效。"""
+    import win32gui as _wg
+
+    ml, mt, _, _ = _wg.GetWindowRect(main_hwnd)
+    sx, sy = ml + int(rel_x), mt + int(rel_y)
     try:
-        from uiautomation import uiautomation as uia
-        import win32gui as _wg
-
-        rhs = []
-        _wg.EnumChildWindows(main_hwnd, lambda c, a: (a.append(c) if _wg.GetClassName(c) == "Chrome_RenderWidgetHostHWND" else None) or True, rhs)
-        for rh in rhs:
-            root = uia.ControlFromHandle(rh)
-            found = []
-
-            def _walk(c, depth=0):
-                if depth > 8 or found:
-                    return
-                try:
-                    nm = c.Name
-                    ct = c.ControlTypeName
-                    r = c.BoundingRectangle
-                    if ct == "TextControl" and nm == "已处理" and r.right - r.left < 100 and r.top - r.bottom < -10:
-                        found.append(((r.left + r.right) // 2, (r.top + r.bottom) // 2))
-                        return
-                    for ch in c.GetChildren():
-                        _walk(ch, depth + 1)
-                except Exception:
-                    pass
-
-            _walk(root)
-            if found:
-                cx, cy = found[0]
-                heartbeat("切换到左侧「已处理」列表（抓取历史审批完的单据）…")
-                _physical_click_screen(cx, cy)
-                time.sleep(2.5)
-                return True
+        _wg.ShowWindow(main_hwnd, 9)
+        _wg.SetForegroundWindow(main_hwnd)
+        time.sleep(0.25)
     except Exception:
         pass
+    _physical_click_screen(sx, sy)
 
-    # 回退 OCR 定位「已处理」（要求在左侧菜单栏 x < 160 且独立成词）
-    for _ in range(2):
-        guard()
-        im = _print_window(main_hwnd)
-        ml, mt, _, _ = win32gui.GetWindowRect(main_hwnd)
+
+def _is_processed_menu_selected(main_hwnd: int, ocr, tess_dir: str) -> tuple[bool, str]:
+    """校验左侧菜单「已处理」是否已被选中（高亮背景判断）。
+
+    企微左侧菜单选中项有一条蓝色圆角背景块，RGB 蓝色通道明显高于红/绿通道（如 B-R > 12）。
+    对比「待处理」行与「已处理」行的中心背景色：谁偏蓝说明谁处于选中态。
+    返回 (是否选中已处理, 诊断说明)。
+    """
+    try:
+        im = _print_window(main_hwnd).convert("RGB")
         lines = _ocr_lines_2x(im, ocr, tess_dir)
-        hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if l < 160 and txt.strip().replace(" ", "") == "已处理"]
-        if not hits:
-            # 宽松一点：左侧区域以「已处理」开头且不含其它长文本
-            hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if l < 160 and txt.strip().startswith("已处理") and len(txt.strip()) <= 6]
-        if hits:
-            l, t, rr, bb, _ = sorted(hits, key=lambda x: x[1])[0]
-            _click_main_rel((l + min(rr, l + 60)) // 2, (t + bb) // 2)
-            time.sleep(2.5)
-            heartbeat("已通过视觉定位切换到左侧「已处理」列表…")
+        pend_y = None
+        done_y = None
+        pend_x = None
+        done_x = None
+        for (l, t, rr, bb, txt) in lines:
+            s = txt.strip().replace(" ", "")
+            if l < 170 and s.startswith("待处理") and len(s) <= 8 and 80 < t < 500:
+                pend_x, pend_y = l, (t + bb) // 2
+            if l < 170 and s.startswith("已处理") and not s.startswith("已提交") and len(s) <= 8 and 80 < t < 500:
+                done_x, done_y = l, (t + bb) // 2
+        if done_y is None:
+            return False, "OCR 未识别到左侧「已处理」菜单"
+        # 取文字左侧空白背景（避开黑色文字笔画），即行按钮背景色
+        def _row_bg(y: int) -> tuple[int, int, int]:
+            xs = [x for x in range(max(60, done_x - 20), min(205, done_x + 5), 2)] if done_x else list(range(72, 95, 2))
+            samples = []
+            for x in xs:
+                for dy in (-14, 14):
+                    try:
+                        samples.append(im.getpixel((min(x, im.width - 1), max(0, min(y + dy, im.height - 1)))))
+                    except Exception:
+                        pass
+            if not samples:
+                return (255, 255, 255)
+            samples.sort()
+            return samples[len(samples) // 2]
+
+        bg_done = _row_bg(done_y)
+        bg_pend = _row_bg(pend_y) if pend_y is not None else (248, 249, 251)
+        # 选中态：B - R >= 10（蓝色高亮底，如 (228, 238, 254)）
+        done_sel = (bg_done[2] - bg_done[0]) >= 10
+        pend_sel = (bg_pend[2] - bg_pend[0]) >= 10
+        return (done_sel and not pend_sel), f"已处理背景RGB={bg_done}(B-R={bg_done[2]-bg_done[0]}), 待处理背景RGB={bg_pend}"
+    except Exception as exc:
+        return False, f"高亮检测异常：{exc}"
+
+
+def _switch_to_processed_menu(main_hwnd: int, ocr, tess_dir: str, guard, heartbeat) -> bool:
+    """在审批应用内把左侧菜单切到「已处理」，并验证高亮生效后才返回 True。
+
+    注意：使用屏幕绝对坐标点击（不用局部函数 _click_main_rel），并在每次点击后验证切换成功，避免点错列表后抓错单。
+    """
+    for attempt in range(3):
+        guard()
+        ok_sel, diag = _is_processed_menu_selected(main_hwnd, ocr, tess_dir)
+        if ok_sel:
+            heartbeat("已确认当前处于「已处理」列表，开始抓取历史已处理单据…")
             return True
-        # 可能还没进入审批应用，先尝试点「待处理」进入审批应用
-        thit = next(((l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 160 and txt.strip().startswith("待处理")), None)
-        if thit:
-            l, t, rr, bb = thit
-            _click_main_rel((l + 20), (t + bb) // 2)
-            time.sleep(2.5)
-            continue
-        break
+
+        click_pos = None
+        # 1) 优先原生 UIA 找左侧「已处理」文本控件（宽度小于 150px，避免误抓整个页面容器 Document）
+        try:
+            from uiautomation import uiautomation as uia
+            import win32gui as _wg
+
+            rhs = []
+            _wg.EnumChildWindows(main_hwnd, lambda c, a: (a.append(c) if _wg.GetClassName(c) == "Chrome_RenderWidgetHostHWND" else None) or True, rhs)
+            for rh in rhs:
+                if not click_pos:
+                    root = uia.ControlFromHandle(rh)
+                    found = []
+
+                    def _walk(c, depth=0):
+                        if depth > 9:
+                            return
+                        try:
+                            nm = (c.Name or "").strip()
+                            ct = c.ControlTypeName
+                            r = c.BoundingRectangle
+                            # 排除整个文档/面板大容器（宽度 > 150），只认宽度为菜单文字宽的独立 Text 控件
+                            if nm == "已处理" and ct in ("TextControl", "MenuItemControl", "ButtonControl") and 10 < (r.right - r.left) < 150 and (r.bottom - r.top) < 50:
+                                found.append(((r.left + r.right) // 2, (r.top + r.bottom) // 2))
+                            for ch in c.GetChildren():
+                                _walk(ch, depth + 1)
+                        except Exception:
+                            pass
+
+                    _walk(root)
+                    if found:
+                        # 转换成相对主窗口左上角的偏移
+                        ml, mt, _, _ = _wg.GetWindowRect(main_hwnd)
+                        cx_abs, cy_abs = found[0]
+                        click_pos = (cx_abs - ml, cy_abs - mt)
+                        heartbeat(f"UIA 定位「已处理」菜单位于窗口内 ({click_pos[0]}, {click_pos[1]})…")
+                        break
+        except Exception:
+            pass
+
+        # 2) OCR 兜底：直接拿相对主窗口坐标的屏幕像素点，调 _click_screen_abs_in_main（不再调用未定义的 _click_main_rel）
+        if click_pos is None:
+            im = _print_window(main_hwnd)
+            lines = _ocr_lines_2x(im, ocr, tess_dir)
+            hits = []
+            for (l, t, rr, bb, txt) in lines:
+                s = txt.strip().replace(" ", "")
+                if l < 165 and s.startswith("已处理") and not s.startswith("已提交") and len(s) <= 7 and 80 < t < 500:
+                    hits.append((l, t, rr, bb))
+            if hits:
+                l, t, rr, bb = sorted(hits, key=lambda x: x[1])[0]
+                click_pos = (int((l + min(rr, l + 60)) // 2), int((t + bb) // 2))
+            else:
+                # 没找到「已处理」，可能还没进审批应用 -> 先点「待处理」或「我收到的」进入审批应用
+                pend_hit = next(
+                    ((l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 165 and txt.strip().startswith("待处理") and 80 < t < 500),
+                    None,
+                )
+                if pend_hit:
+                    l, t, rr, bb = pend_hit
+                    click_pos = (l + 22, (t + bb) // 2)
+                    heartbeat("尚未进入审批菜单，先点击「待处理」进入审批应用后再切到「已处理」…")
+                else:
+                    heartbeat("未识别到左侧「已处理」菜单，尝试重试定位…")
+                    time.sleep(1.5)
+                    continue
+
+        heartbeat(f"点击切换到「已处理」菜单（第 {attempt + 1} 次尝试）…")
+        _click_screen_abs_in_main(main_hwnd, click_pos[0], click_pos[1])
+        time.sleep(2.2)
+
+    ok_sel, diag = _is_processed_menu_selected(main_hwnd, ocr, tess_dir)
+    if ok_sel:
+        heartbeat("已确认当前处于「已处理」列表，开始抓取历史已处理单据…")
+        return True
+    heartbeat(f"⚠ 切换到「已处理」列表未生效（{diag}），为防抓错待处理单已停止")
     return False
 
 
@@ -2844,11 +2982,20 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         scope_norm = scope if scope in ("pending_only", "history_done") else "pending_only"
         list_phase = "pending"  # 当前遍历的列表阶段："pending"（待处理）| "history"（已处理）
 
-        # 若明确指定只抓「已处理」历史单，直接切到左侧「已处理」列表
+        # 若明确指定只抓「已处理」历史单，必须先确认已切到左侧「已处理」列表，否则直接停止，绝不去抓「待处理」列表
         if scope_norm == "history_done":
             list_phase = "history"
-            _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
-            time.sleep(1.5)
+            switched_ok = _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
+            if not switched_ok:
+                st.update({
+                    "running": False, "done": True, "ok": False, "stage": "ERROR",
+                    "count": 0, "run_id": run_id,
+                    "message": "未能成功切换到企业微信左侧「已处理」菜单（当前仍停留在「待处理」）。为防止抓错列表已自动停止，请检查企业微信窗口未被弹窗遮挡后重试。",
+                })
+                journal.safe_finish("FAILED", st["message"], "switch_processed_failed", level="ERROR", is_error=True)
+                _save_status(job_dir, st)
+                return st
+            time.sleep(1.0)
 
         pending_rows = _get_pending_rows(allow_all_status=(list_phase == "history"))
         m_tot = re.search(r"待处理\s*(\d+)", w_full or "")
@@ -3049,72 +3196,106 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 reached_list_end = True
                 return True
 
-            def _fallback_open_history_row_from_list() -> bool:
-                """历史模式兜底：详情窗翻页失效时，回「已处理」列表点选尚未在本次 catalog 中的下一行。"""
-                nonlocal detail_hwnd, rh
-                # 切回主窗口列表页（把主窗口带到前台）
-                try:
-                    _user32().ShowWindow(main_hwnd, 9)
-                    _user32().SetForegroundWindow(main_hwnd)
-                except Exception:
-                    pass
-                time.sleep(1.2)
-                rows_all = _get_pending_rows(allow_all_status=True)
-                # 逐个点候选行，直到点开的详情编号不在本次 catalog 中
-                for (cy_r, cx_r) in rows_all[:12]:
-                    guard()
-                    _smart_click_screen(cx_r, cy_r, None, main_hwnd)
-                    for _ in range(12):
-                        time.sleep(0.5)
-                        cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
-                        if not cefs:
-                            continue
-                        cand_dh = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
-                        rh_c2 = _get_render_hwnd(cand_dh)
-                        if not rh_c2:
-                            break
-                        try:
-                            ft_c2, nd_c2 = _read_detail_uia(rh_c2, *win32gui.GetWindowRect(cand_dh)[:2])
-                        except Exception:
-                            continue
-                        nid_c2 = extract_approval_no(nd_c2, ft_c2)
-                        if nid_c2 and _looks_like_approval_detail(ft_c2, nd_c2, nid_c2):
-                            if nid_c2 in catalog:
-                                break  # 这一行已在本次抓过，试下一行
-                            # 找到了新行：关闭旧详情窗，切换到新详情窗
-                            for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
-                                if old_h != cand_dh:
-                                    _user32().PostMessageW(old_h, 0x0010, 0, 0)
-                            detail_hwnd = cand_dh
-                            rh = rh_c2
-                            detail_hwnds_to_close.add(detail_hwnd)
-                            time.sleep(1.5)
-                            return True
-                return False
+            def _get_history_list_rows_with_text() -> list[tuple[int, int, str]]:
+                """读取「已处理」列表当前可见行：(cy, cx, 该卡片文本摘要)，按屏幕从上到下排序。"""
+                out: list[tuple[int, int, str]] = []
+                rh_use = list_state.get("rh") or pending_list_rh
+                if rh_use:
+                    try:
+                        r0 = win32gui.GetWindowRect(rh_use)
+                        _, nds = _read_detail_uia(rh_use, r0[0], r0[1])
+                        # 按「金额：」节点划分卡片边界（每张卡片最后一行是金额），取每张卡片的状态行 y 坐标
+                        st_nodes = [n for n in nds if (n.get("name") or "").strip() in ("已通过", "已同意", "已驳回", "已撤回", "审批中", "已完成") and _has_rect(n.get("rect") or [])]
+                        st_nodes.sort(key=lambda n: n["rect"][1])
+                        # 收集日期行辅助生成行指纹
+                        date_nodes = [n for n in nds if re.fullmatch(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}", (n.get("name") or "").strip()) and _has_rect(n.get("rect") or [])]
+                        money_nodes = [n for n in nds if "金额" in (n.get("name") or "") and any(ch.isdigit() for ch in (n.get("name") or "")) and _has_rect(n.get("rect") or [])]
+                        for i, sn in enumerate(st_nodes):
+                            y_top = sn["rect"][1]
+                            y_bot = st_nodes[i + 1]["rect"][1] if i + 1 < len(st_nodes) else y_top + 220
+                            dt_txt = next(((d.get("name") or "") for d in date_nodes if y_top <= d["rect"][1] < y_bot), "")
+                            mn_txt = next(((m.get("name") or "") for m in money_nodes if y_top <= m["rect"][1] < y_bot), "")
+                            fp_row = f"{sn.get('name')}|{dt_txt}|{mn_txt}"
+                            cy_abs = int(round(r0[1] + (sn["rect"][1] + sn["rect"][3]) / 2))
+                            cx_abs = int(round(r0[0] + max(50, sn["rect"][0] - 40)))
+                            # 排除超出当前可见渲染区上下边缘的行
+                            if (r0[1] + 95) <= cy_abs <= (r0[3] - 30):
+                                if not out or abs(out[-1][0] - cy_abs) >= 35:
+                                    out.append((cy_abs, cx_abs, fp_row))
+                    except Exception:
+                        pass
+                if not out:
+                    for (cy_r, cx_r) in _get_pending_rows(allow_all_status=True):
+                        out.append((cy_r, cx_r, f"y:{cy_r}"))
+                return out
 
-            if action == "stop":
-                # 不限状态模式：待处理列表的新单抓完后若还没达到设定数量，自动接着切到「已处理」列表继续抓历史单
-                if scope_norm == "all_status" and list_phase == "pending" and len(catalog) < max_cards:
-                    list_phase = "history"
-                    official_pending_total = 0
-                    reached_list_end = False
-                    heartbeat(f"待处理新单已抓完（已抓 {len(catalog)} 张），按「不限状态」配置切换到「已处理」列表继续补齐至 {max_cards} 张…")
-                    for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
-                        _user32().PostMessageW(old_h, 0x0010, 0, 0)
-                    time.sleep(1.0)
+            # 记录历史模式「已点击尝试过的列表行指纹」（避免在同一次列表遍历里反复点同一行）
+            tried_row_fps: set[str] = set()
+
+            def _fallback_open_history_row_from_list() -> bool:
+                """历史模式专用：回「已处理」列表，点选尚未在本次 catalog 中、且未尝试过的行；
+                当前可见行都试过但仍未凑满数量时，自动向下滚动列表加载更早的历史单据（到底滚不动才结束）。"""
+                nonlocal detail_hwnd, rh
+                for scroll_round in range(15):
+                    guard()
+                    # 把主窗口带到前台（若详情弹窗盖住列表，先最小化/关闭非必要的遮挡详情窗以便点击列表）
                     try:
                         _user32().ShowWindow(main_hwnd, 9)
                         _user32().SetForegroundWindow(main_hwnd)
                     except Exception:
                         pass
-                    time.sleep(1.0)
-                    _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
-                    time.sleep(2.0)
-                    rows_h = _get_pending_rows(allow_all_status=True)
-                    if rows_h and _fallback_open_history_row_from_list():
-                        continue
-                    st["message"] = f"待处理新单已采完，且「已处理」列表无更多单据（本次共采集 {len(catalog)} 张）。"
-                    break
+                    time.sleep(0.9)
+                    rows_all = _get_history_list_rows_with_text()
+                    if not rows_all:
+                        return False
+                    # 优先点「未尝试过 且 不在 catalog 中」的行
+                    candidates = [(cy_r, cx_r, fp_r) for (cy_r, cx_r, fp_r) in rows_all if fp_r not in tried_row_fps]
+                    for (cy_r, cx_r, fp_r) in candidates:
+                        guard()
+                        tried_row_fps.add(fp_r)
+                        _smart_click_screen(cx_r, cy_r, None, main_hwnd)
+                        for _ in range(12):
+                            time.sleep(0.5)
+                            cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
+                            if not cefs:
+                                continue
+                            cand_dh = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
+                            rh_c2 = _get_render_hwnd(cand_dh)
+                            if not rh_c2:
+                                break
+                            try:
+                                ft_c2, nd_c2 = _read_detail_uia(rh_c2, *win32gui.GetWindowRect(cand_dh)[:2])
+                            except Exception:
+                                continue
+                            nid_c2 = extract_approval_no(nd_c2, ft_c2)
+                            if nid_c2 and _looks_like_approval_detail(ft_c2, nd_c2, nid_c2):
+                                if nid_c2 in catalog:
+                                    break  # 这张已抓过，试下一行候选
+                                # 找到新单：关闭其它详情弹窗，锁定新弹窗句柄
+                                for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
+                                    if old_h != cand_dh:
+                                        _user32().PostMessageW(old_h, 0x0010, 0, 0)
+                                detail_hwnd = cand_dh
+                                rh = rh_c2
+                                detail_hwnds_to_close.add(detail_hwnd)
+                                time.sleep(1.4)
+                                return True
+
+                    # 本轮可见行都试过了还没找到新单 -> 向下滚动「已处理」列表加载更早的历史单据
+                    im_before = _print_window(main_hwnd).crop((210, 160, 700, 560)).tobytes()
+                    _wheel_at_screen_point(cx_r if 'cx_r' in locals() else 300, cy_r if 'cy_r' in locals() else 350, -480)
+                    time.sleep(1.5)
+                    im_after = _print_window(main_hwnd).crop((210, 160, 700, 560)).tobytes()
+                    new_rows = _get_history_list_rows_with_text()
+                    untried_after = [r for r in new_rows if r[2] not in tried_row_fps]
+                    if im_before == im_after and not untried_after:
+                        # 列表画面完全没动且没有新行 -> 真正到底了
+                        return False
+                    if not untried_after and scroll_round >= 6:
+                        return False
+                return False
+
+            if action == "stop":
                 if list_phase == "history":
                     # 历史列表回绕/到底
                     st["message"] = f"{reason}（本次共采集 {len(catalog)} 张单据）"
@@ -3282,51 +3463,15 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 break
 
             if list_phase == "history":
-                # 历史列表优先用详情「>」翻页；翻不动时回「已处理」列表点击下一行未抓过的单据
-                moved = False
-                try:
-                    # 复用 _advance_or_stop 做一次轻量翻页检测，但不在它内部直接终止外层循环
-                    before_ids = set(catalog.keys())
-                    tail_tip = f"历史列表已检查完（本次采集 {len(catalog)} 张）。"
-                    # 临时清 reached_list_end 标记
-                    reached_list_end = False
-                    stop_flag = _advance_or_stop(tail_tip)
-                    if not stop_flag and not reached_list_end:
-                        moved = True
-                    else:
-                        reached_list_end = False
-                except Exception:
-                    pass
-                if moved:
-                    time.sleep(1.0)
-                    continue
-                # 翻页不动 -> 回列表点击下一行
-                heartbeat("详情翻页无下一页，返回「已处理」列表继续选取下一张历史单…")
+                # 「已处理」列表打开的是独立详情弹窗（无底部「>」翻页按钮），不再浪费时间试翻页，
+                # 直接回「已处理」列表选取下一张未抓过的单据（不够会自动滚动加载更早历史单）。
+                heartbeat("返回「已处理」列表继续选取下一张历史单…")
                 if _fallback_open_history_row_from_list():
                     continue
                 st["message"] = f"已遍历完「已处理」列表可访问的历史单据（本次共采集 {len(catalog)} 张）。"
                 break
 
             if _advance_or_stop(f"已采集完当前列表内的新待审单据（本次新采集 {len(catalog)} 张）。"):
-                # 不限状态模式：待处理翻到底了但还不够数量，切到「已处理」补齐
-                if scope_norm == "all_status" and list_phase == "pending" and len(catalog) < max_cards:
-                    list_phase = "history"
-                    official_pending_total = 0
-                    reached_list_end = False
-                    for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
-                        _user32().PostMessageW(old_h, 0x0010, 0, 0)
-                    time.sleep(1.0)
-                    try:
-                        _user32().ShowWindow(main_hwnd, 9)
-                        _user32().SetForegroundWindow(main_hwnd)
-                    except Exception:
-                        pass
-                    _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
-                    time.sleep(2.0)
-                    if _fallback_open_history_row_from_list():
-                        continue
-                    st["message"] = f"待处理与已处理列表均已检查完（本次共采集 {len(catalog)} 张）。"
-                    break
                 break
             time.sleep(1.0)
 
