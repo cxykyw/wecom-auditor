@@ -508,7 +508,7 @@ def list_cleanup_overview(Session, data_root: Path) -> dict:
     # 磁盘占用概览（主要目录）
     data_root = Path(data_root)
     dir_sizes = {}
-    for name in ("raw", "extracted", "quarantine", "ai_reviews", "ai_full_parse", "compare_cache", "ocr_cache", "diagnostics", "reports", "screenshots", "imports", "mac_bridge"):
+    for name in ("raw", "extracted", "quarantine", "ai_reviews", "ai_full_parse", "compare_cache", "ocr_cache", "pdf_page_cache", "diagnostics", "reports", "screenshots", "imports", "mac_bridge"):
         p = data_root / name
         dir_sizes[name] = _dir_size_bytes(p) if p.exists() else 0
     return {

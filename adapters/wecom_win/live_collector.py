@@ -1383,9 +1383,9 @@ def _scroll_detail_to_top(dh: int, guard, max_steps: int = 14):
         if still >= 2 and lbl_y is not None:
             return
         last_sig = sig
-        _wheel_step_at_neutral(dh, +240)
-        time.sleep(0.9)
-    time.sleep(0.5)
+        _wheel_step_at_neutral(dh, +360)
+        time.sleep(0.35)
+    time.sleep(0.2)
 
 
 def _capture_stepwise_screens(dh: int, guard, shots_dir: Path, ext_id_hint: str, on_snapshot, max_screens: int = 4) -> list[str]:
@@ -2087,6 +2087,70 @@ def _download_declared_attachments(
 
 _PREWARM_Q = None
 _PREWARM_DONE = None
+_LIVE_INGEST_CV = None
+_LIVE_INGEST_PQ = None  # 小顶堆：(附件总字节数, 入队序号, entry)，小单优先解析出金额，大单不堵小单
+_LIVE_INGEST_SEQ = 0
+_LIVE_INGEST_STOP = False
+
+
+def _live_ingest_dispatcher(cfg: dict, run_id: str, trigger: str):
+    global _LIVE_INGEST_CV, _LIVE_INGEST_PQ, _LIVE_INGEST_STOP
+    import heapq
+
+    while True:
+        with _LIVE_INGEST_CV:
+            while (not _LIVE_INGEST_PQ) and (not _LIVE_INGEST_STOP):
+                _LIVE_INGEST_CV.wait(timeout=0.5)
+            if (not _LIVE_INGEST_PQ) and _LIVE_INGEST_STOP:
+                return
+            _, _, entry = heapq.heappop(_LIVE_INGEST_PQ)
+        ext_id = entry["approval_id"]
+        try:
+            _ingest_entry_now(cfg, entry, run_id, trigger)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            print(f"[边抓边入库异常 {ext_id}] {exc}", flush=True)
+
+
+def _ingest_entry_now(cfg: dict, entry: dict, run_id: str, trigger: str):
+    """边抓边入库：抓完一单附件落盘立即在后台解析并执行规则核验，使代码金额提前弹出。
+
+    注意：只使用本地已落盘的 catalog（MockWeComAdapter 回放），不操作企业微信窗口；
+    同一主 run_id 幂等（已 AUDIT_DONE 的单后续合并核验会自动跳过重复解析）。
+    """
+    from orchestration.runner import BatchRunner
+    ext_id = entry["approval_id"]
+    c1 = {ext_id: entry}
+    r1 = BatchRunner(cfg, c1, source_app="wecom_win_live")
+    # 清理本单旧派生行（与整批清理逻辑一致）
+    from sqlalchemy import delete, select
+    from persistence.db import (
+        Approval, ApprovalField, ApprovalFlow, Attachment, AuditEvidence, AuditResult,
+        ExtractedDocument, ExtractedField, FileNode, InvoiceNumber, ReviewHistory, TaskStep,
+    )
+
+    with r1.Session() as s:
+        pks = list(s.scalars(select(Approval.id).where(Approval.source_app == "wecom_win_live", Approval.external_approval_id == ext_id)).all())
+        if pks:
+            result_ids = list(s.scalars(select(AuditResult.id).where(AuditResult.approval_id.in_(pks))).all())
+            if result_ids:
+                s.execute(delete(AuditEvidence).where(AuditEvidence.audit_result_id.in_(result_ids)))
+            s.execute(delete(AuditResult).where(AuditResult.approval_id.in_(pks)))
+            s.execute(delete(ReviewHistory).where(ReviewHistory.approval_id.in_(pks)))
+            s.execute(delete(ExtractedField).where(ExtractedField.approval_id.in_(pks)))
+            s.execute(delete(InvoiceNumber).where(InvoiceNumber.approval_id.in_(pks)))
+            s.execute(delete(ExtractedDocument).where(ExtractedDocument.approval_id.in_(pks)))
+            s.execute(delete(FileNode).where(FileNode.approval_id.in_(pks)))
+            s.execute(delete(Attachment).where(Attachment.approval_id.in_(pks)))
+            s.execute(delete(ApprovalField).where(ApprovalField.approval_id.in_(pks)))
+            s.execute(delete(ApprovalFlow).where(ApprovalFlow.approval_id.in_(pks)))
+            s.execute(delete(Approval).where(Approval.id.in_(pks)))
+        from orchestration.runner import _uuid_id as _mk_pk
+        this_pk = _mk_pk("app", f"wecom_win_live:{ext_id}")
+        s.execute(delete(TaskStep).where(TaskStep.run_id == run_id, TaskStep.approval_id.in_(list(pks) + [this_pk])))
+        s.commit()
+    r1.run(run_id=run_id, trigger=trigger if trigger != "manual_fetch" else "win_live_readonly", inject_transient_fault=False)
 
 
 def _prewarm_worker():
@@ -2105,6 +2169,7 @@ def _prewarm_worker():
         try:
             files = item.get("files", [])
             media_dirs = {}
+            pdfs_to_render = []
             for fp_str in files:
                 p = Path(fp_str)
                 if not p.is_file():
@@ -2114,6 +2179,8 @@ def _prewarm_worker():
                         ocr.recognize(str(p))
                     except Exception:
                         pass
+                elif p.suffix.lower() == ".pdf":
+                    pdfs_to_render.append(str(p))
                 elif p.suffix.lower() in (".docx", ".xlsx"):
                     mdir = p.parent / (p.stem + "_media")
                     media_dirs[str(mdir)] = True
@@ -2130,6 +2197,13 @@ def _prewarm_worker():
                 imgs = [p for p in d.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tiff")]
                 if imgs:
                     _prewarm_images_batch(ocr, imgs)
+            if pdfs_to_render:
+                try:
+                    from audit.pdf_vision import render_many_pdfs_for_vision
+
+                    render_many_pdfs_for_vision(pdfs_to_render, cfg, workers=3)
+                except Exception:
+                    pass
         except Exception as exc:
             print(f"[预解析缓存跳过] {exc}", flush=True)
 
@@ -2176,7 +2250,7 @@ def _enqueue_live_prewarm(entry: dict, job_dir: Path):
     _PREWARM_Q.put({"files": files})
 
 
-def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 4.2, run_id: str = "", trigger: str = "manual_fetch") -> dict:
+def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 2.4, run_id: str = "", trigger: str = "manual_fetch") -> dict:
     _require_windows()
     import win32gui
 
@@ -2724,7 +2798,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 """翻到待处理下一页：先试记忆/固定坐标，翻不动再用像素扫描重新定位 > 按钮并更新缓存；翻不动才结束。"""
                 nonlocal detail_hwnd, rh, reached_list_end
                 for attempt in range(2):
-                    time.sleep(interval_sec + random.uniform(0, 0.8))
+                    # 风控安全节流：两次「翻页点击」之间至少间隔 interval_sec（默认 2.4s，加随机抖动后 2.8~3.6s，
+                    # 加上本地采集本身耗时，实际点击间隔约 4~6 秒，与人工正常翻页节奏一致，杜绝密集连点）；
+                    # 省去的只是「页面早就加载完后的多余死等」，服务器收到的点击节奏反而更平滑。
+                    time.sleep(interval_sec + random.uniform(0.4, 1.2))
                     guard()
                     if not win32gui.IsWindow(detail_hwnd):
                         st["message"] = tail_msg
@@ -2739,8 +2816,9 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         return True
                     off_x, off_y = _find_detail_next_btn_offset(detail_hwnd, force_scan=(attempt > 0))
                     _smart_click_screen(dl_c + off_x, dt_c + off_y, rh_c if _uia_available_on_hwnd(rh_c) else None, detail_hwnd)
-                    for _ in range(10 if attempt == 0 else 8):
-                        time.sleep(0.8)
+                    # 先给企微服务端一次正常的页面响应窗口（0.6s 后开始轮询 UIA，UIA 只读本机窗口，不发网络请求）
+                    time.sleep(0.6)
+                    for _ in range(14 if attempt == 0 else 10):
                         guard()
                         if not win32gui.IsWindow(detail_hwnd):
                             st["message"] = tail_msg
@@ -2750,11 +2828,13 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         try:
                             ft_c, nd_c = _read_detail_uia(rh_c, *win32gui.GetWindowRect(detail_hwnd)[:2])
                         except Exception:
+                            time.sleep(0.3)
                             continue
                         nid = extract_approval_no(nd_c, ft_c)
                         if nid and nid != ext_id0 and _looks_like_approval_detail(ft_c, nd_c, nid):
-                            time.sleep(1.5)
+                            time.sleep(0.6)
                             return False
+                        time.sleep(0.3)
                 st["message"] = tail_msg
                 reached_list_end = True
                 return True
@@ -2796,7 +2876,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             def on_snap(ft, nd):
                 snaps.append(parse_windows_detail(nd, ft))
 
-            screenshot_paths = _capture_stepwise_screens(detail_hwnd, guard, shots_dir, ext_id0, on_snap, max_screens=8)
+            screenshot_paths = _capture_stepwise_screens(detail_hwnd, guard, shots_dir, ext_id0, on_snap, max_screens=3)
             # 仅合并与 ext_id0 编号一致的快照（彻底防止串单）
             valid_snaps = [p for p in snaps if (p.get("external_approval_id") or "") in ("", ext_id0)]
             parsed = merge_parsed_snapshots(valid_snaps) if valid_snaps else parse_windows_detail(nd_now, ft_now)
@@ -2836,12 +2916,25 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             entry["approval_id"] = ext_id0
             catalog[ext_id0] = entry
             seen_pending_in_official.add(ext_id0)
-            # 后台预解析队列：立即把这单已下载的附件做本地 OCR 解析并写入哈希缓存，
-            # 前台继续抓下一单；正式核验时直接命中缓存秒级出金额，AI 仍在代码核验完成后才启动。
-            try:
-                _enqueue_live_prewarm(entry, job_dir)
-            except Exception:
-                pass
+            # 后台边抓边入库：立即把本单（已下载完整附件）交给本地解析+规则核验出金额，与下一单的抓取同时进行。
+            # 附件完整性门禁：本单只有入库跑完变成 AUDIT_DONE/MANUAL_REVIEW 后，纯 AI 才会启动（本单附件已全量齐全）。
+            import threading as _bg_th
+            import heapq as _hq
+
+            global _LIVE_INGEST_CV, _LIVE_INGEST_PQ, _LIVE_INGEST_SEQ, _LIVE_INGEST_STOP
+            # 用单例 Condition 保护小顶堆队列（小单优先入库，大单不堵后面小单）
+            if _LIVE_INGEST_CV is None:
+                _LIVE_INGEST_CV = _bg_th.Condition()
+            with _LIVE_INGEST_CV:
+                if _LIVE_INGEST_PQ is None:
+                    _LIVE_INGEST_PQ = []
+                    _LIVE_INGEST_STOP = False
+                    _bg_th.Thread(target=_live_ingest_dispatcher, args=(cfg, run_id, trigger), daemon=True, name="live-ingest-dispatcher").start()
+                total_sz = sum((Path(a.get("path") or "").stat().st_size if a.get("path") and Path(a.get("path") or "").is_file() else 0) for a in (entry.get("attachments") or []))
+                _LIVE_INGEST_SEQ += 1
+                _hq.heappush(_LIVE_INGEST_PQ, (total_sz, _LIVE_INGEST_SEQ, entry))
+                _LIVE_INGEST_CV.notify_all()
+            # 不再重复跑预 OCR 队列（边抓边入库自身就会解析全部附件并写入哈希缓存，避免两个后台抢显卡锁拖慢入库）
 
             st.update({
                 "processed": scanned_pages,
@@ -2906,12 +2999,24 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         st.update({"stage": "AUDITING", "message": f"采集完成，正在对 {len(catalog)} 张真实单据与附件原件执行规则核验与解析…"})
         _save_status(job_dir, st)
 
-        # 先等后台预解析队列把已抓附件的图片缓存识别完（通常只剩最后 1~2 张）
+        # 先等后台「边抓边入库」线程把尚在途中的单跑完（此前抓完的单早已出金额了！），
+        # 再跑一次整批合并（已完成单直接跳过 EXTRACT，仅统一重算跨审批发票查重并出正式报告）。
+        if _LIVE_INGEST_CV is not None:
+            with _LIVE_INGEST_CV:
+                _LIVE_INGEST_STOP = True
+                _LIVE_INGEST_CV.notify_all()
+            for _ in range(300):
+                import threading as _th
+                still_running = any(t.name == "live-ingest-dispatcher" and t.is_alive() for t in _th.enumerate())
+                if not still_running:
+                    break
+                time.sleep(1.0)
         if _PREWARM_Q is not None and _PREWARM_DONE is not None:
-            st["message"] = f"等待后台预解析附件图片缓存完成（已预读 {catalog} 张单据…）…"
+            # 给预解析 OCR 队列收尾（仅后台缓存，不阻塞金额展示）
             _PREWARM_Q.put(None)
-            _PREWARM_DONE.wait(timeout=180)
-            st["message"] = f"预解析就绪，正在对 {len(catalog)} 张单据执行规则核验…"
+            st["message"] = f"正在合并核验 {len(catalog)} 张单据与生成报告…"
+        else:
+            st["message"] = f"正在合并核验 {len(catalog)} 张单据与生成报告…"
         cfg["automation"]["simulate_action_delay_ms"] = 0
         runner = BatchRunner(cfg, catalog, source_app="wecom_win_live")
 
@@ -2923,31 +3028,37 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             FileNode, InvoiceNumber, ReviewHistory,
         )
 
+        # 增量合并：已由「边抓边入库」跑完（AUDIT_DONE / MANUAL_REVIEW）且已有解析节点的单据保留成果，
+        # 最后一批统一在 runner 第 6 步对全部单据重算规则（覆盖跨审批重复发票规则），不重复做 OCR/解压。
         ext_ids = list(catalog.keys())
         with runner.Session() as s:
-            pks = list(s.scalars(select(Approval.id).where(Approval.source_app == "wecom_win_live", Approval.external_approval_id.in_(ext_ids))).all())
-            if pks:
-                result_ids = list(s.scalars(select(AuditResult.id).where(AuditResult.approval_id.in_(pks))).all())
-                if result_ids:
-                    s.execute(delete(AuditEvidence).where(AuditEvidence.audit_result_id.in_(result_ids)))
-                s.execute(delete(AuditResult).where(AuditResult.approval_id.in_(pks)))
-                s.execute(delete(ReviewHistory).where(ReviewHistory.approval_id.in_(pks)))
-                s.execute(delete(ExtractedField).where(ExtractedField.approval_id.in_(pks)))
-                s.execute(delete(InvoiceNumber).where(InvoiceNumber.approval_id.in_(pks)))
-                s.execute(delete(ExtractedDocument).where(ExtractedDocument.approval_id.in_(pks)))
-                s.execute(delete(FileNode).where(FileNode.approval_id.in_(pks)))
-                s.execute(delete(Attachment).where(Attachment.approval_id.in_(pks)))
-                s.execute(delete(ApprovalField).where(ApprovalField.approval_id.in_(pks)))
-                s.execute(delete(ApprovalFlow).where(ApprovalFlow.approval_id.in_(pks)))
-                for ap in s.scalars(select(Approval).where(Approval.id.in_(pks))).all():
-                    entry = catalog.get(ap.external_approval_id)
+            from persistence.db import TaskStep
+            for ap in s.scalars(select(Approval).where(Approval.source_app == "wecom_win_live", Approval.external_approval_id.in_(ext_ids))).all():
+                entry = catalog.get(ap.external_approval_id)
+                has_nodes = s.query(FileNode).filter(FileNode.approval_id == ap.id).first() is not None
+                already_done = ap.pipeline_status in ("AUDIT_DONE", "MANUAL_REVIEW") and has_nodes
+                if not already_done:
+                    result_ids = list(s.scalars(select(AuditResult.id).where(AuditResult.approval_id == ap.id)).all())
+                    if result_ids:
+                        s.execute(delete(AuditEvidence).where(AuditEvidence.audit_result_id.in_(result_ids)))
+                    s.execute(delete(AuditResult).where(AuditResult.approval_id == ap.id))
+                    s.execute(delete(ReviewHistory).where(ReviewHistory.approval_id == ap.id))
+                    s.execute(delete(ExtractedField).where(ExtractedField.approval_id == ap.id))
+                    s.execute(delete(InvoiceNumber).where(InvoiceNumber.approval_id == ap.id))
+                    s.execute(delete(ExtractedDocument).where(ExtractedDocument.approval_id == ap.id))
+                    s.execute(delete(FileNode).where(FileNode.approval_id == ap.id))
+                    s.execute(delete(Attachment).where(Attachment.approval_id == ap.id))
+                    s.execute(delete(ApprovalField).where(ApprovalField.approval_id == ap.id))
+                    s.execute(delete(ApprovalFlow).where(ApprovalFlow.approval_id == ap.id))
+                    s.execute(delete(TaskStep).where(TaskStep.approval_id == ap.id, TaskStep.step_name.in_(("DETAIL_CAPTURE", "DOWNLOAD_VERIFY", "EXTRACT"))))
                     ap.pipeline_status = "PENDING"
-                    if entry:
-                        ap.applicant = entry["applicant"]
-                        ap.approval_type = entry["approval_type"]
-                        ap.department = entry["department"]
-                        ap.amount = entry["amount"]
-                s.commit()
+                if entry:
+                    ap.run_id = run_id
+                    ap.applicant = entry["applicant"]
+                    ap.approval_type = entry["approval_type"]
+                    ap.department = entry["department"]
+                    ap.amount = entry["amount"]
+            s.commit()
 
         res = runner.run(run_id=run_id, trigger=trigger if trigger != "manual_fetch" else "win_live_readonly", inject_transient_fault=False)
         final_msg = (
@@ -3011,7 +3122,7 @@ def main():
     parser.add_argument("--job-dir", required=True)
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--max-cards", type=int, default=10)
-    parser.add_argument("--interval", type=float, default=4.2)
+    parser.add_argument("--interval", type=float, default=2.4)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--trigger", default="manual_fetch")
     args = parser.parse_args()

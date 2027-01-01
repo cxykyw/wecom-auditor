@@ -167,7 +167,9 @@ def supplement_invoice_candidates(
         return []
     joined = " ".join(c for _, c in clean)
     inv_no_m = re.search(r"(?<!\d)(2\d{19})(?!\d)", joined)
-    if "发票" not in joined and not inv_no_m:
+    # 兼容 OCR 误读「发 票」中间空格（compact 已去空格）或「车￥19.00元」类带「票」字的出租车票
+    is_fuel = bool(re.search(r"(发票|用发票|车费|TAXI|车票)", joined))
+    if not is_fuel and not inv_no_m:
         return []
 
     out: list[dict] = []
@@ -245,14 +247,28 @@ def supplement_invoice_candidates(
         if buyer and buyer_block is not None:
             add("buyer_title", buyer, buyer, buyer_block)
 
-    # 跨行场景兜底：「价税合计」标签与「（小写）¥xxx」不在同一行时，在全文拼接文本里直接提取小写金额
+    # 跨行场景兜底（保守精确版）：
+    # 1) 优先「大写金额（圆）+ 小写数字」——价税合计大写永远不会指向不含税金额；
+    # 2) 其次「价税合计」后紧邻的小写，严禁跨过 备注/开票人/税务/纳税人识别号 等标签（防止抓到不含税合计或税额）。
     if not present("invoice_total"):
-        m_x = re.search(r"价税合计.{0,40}?" + MONEY_TAIL, joined)
+        m_cap = re.search(r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿零]{1,12}圆[壹贰叁肆伍陆柒捌玖拾佰仟万亿零角分整]{0,10}[\s\S]{0,25}?[¥￥]?\s*([0-9]{1,7}[.,][0-9]{2})", joined)
+        if m_cap:
+            val = parse_money(m_cap.group(1).replace(",", "."))
+            if val is not None and val > 0:
+                add("invoice_total", m_cap.group(1), fmt_money(val), block_for(m_cap.group(1)))
+    if not present("invoice_total"):
+        gap = r"(?:(?!备注|开票人|税务|纳税人识别号|信用代码|下载次数).){0,45}?"
+        m_x = re.search(r"价税合计" + gap + MONEY_TAIL, joined)
         if m_x:
             val = parse_money(m_x.group(1))
             if val is not None and val > 0:
-                b = block_for(m_x.group(1)) or clean[0][0]
-                add("invoice_total", m_x.group(1), fmt_money(val), b, conf=float(b.get("confidence", 1.0)))
+                add("invoice_total", m_x.group(1), fmt_money(val), block_for(m_x.group(1)))
+        if not present("invoice_total"):
+            m_x2 = re.search(r"价税合计" + gap + r"([0-9]{1,7}\.[0-9]{2})\s*[¥￥]", joined)
+            if m_x2:
+                val = parse_money(m_x2.group(1))
+                if val is not None and val > 0:
+                    add("invoice_total", m_x2.group(1), fmt_money(val), block_for(m_x2.group(1)))
 
     # 价税合计交叉校验：OCR 偶发把「￥10.00」小数点识别丢变成「￥0.00」（如通行费壹拾元），
     # 若识别出的 invoice_total 为 0.00 且上方「合计 ￥xx.xx」有非零金额，则以合计金额修正。
@@ -300,10 +316,41 @@ def supplement_invoice_candidates(
             elif m:
                 amt_raw, amt_block = m.group(1), block_for(m.group(1))
         if amt_raw:
-            # parse_money 会去掉逗号（千分位），此处逗号系小数点（如 94,50），先替换为小数点。
-            norm_amt = fmt_money(parse_money(amt_raw.replace(",", ".")))
+            norm_amt = fmt_money(parse_money(str(amt_raw).replace(",", ".")))
             fb = amt_block or block_for(amt_raw) or clean[0][0]
-            # 若块内同时含「票价/价税」标签但置信度更高，优先使用含金额的块证据。
-            add("invoice_total", amt_raw, norm_amt, fb)
+            add("invoice_total", str(amt_raw), norm_amt, fb)
+
+    # 出租车/车费发票专项兜底（独立执行，不要求先识别出完整发票号，兼容 OCR 把「金额」读成「车元」或漏读票号）：
+    # 票面常见「车￥19.00元」「117.00元」独立成行、或大写栏缺失
+    if not present("invoice_total") and ("车费" in joined or "出租汽车" in joined or "TAXI" in joined or "里程" in joined):
+        m_price_unit = re.search(r"单价[:：]?\s*([0-9]+\.[0-9]+)", joined)
+        unit_val = parse_money(m_price_unit.group(1)) if m_price_unit else None
+        amt_raw = ""
+        amt_block = None
+        # 1) 车￥19.00元 / 金额￥80.00元
+        m_taxi = re.search(r"(?:车|金额)\s*[¥￥]\s*([0-9]{1,5}\.[0-9]{2})\s*元", joined)
+        if m_taxi:
+            amt_raw, amt_block = m_taxi.group(1), block_for(m_taxi.group(1) + "元")
+        # 2) 独立金额行：优先「里程」附近/全文出现的非单价小数金额（如 80.00元 / 117.00元，部分 OCR 把里程排在金额后面）
+        if not amt_raw:
+            tail_txt = joined[joined.rfind("里程"):] if "里程" in joined else joined
+            cands = re.findall(r"(?<![0-9.])([0-9]{1,4}\.[0-9]{2})\s*元", tail_txt)
+            cands = [c for c in cands if parse_money(c) and parse_money(c) > 1 and (unit_val is None or parse_money(c) != unit_val)]
+            if len(set(cands)) != 1:
+                all_c = re.findall(r"(?<![0-9.])([0-9]{1,4}\.[0-9]{2})\s*元", joined)
+                cands = [c for c in all_c if parse_money(c) and parse_money(c) > 5 and (unit_val is None or parse_money(c) != unit_val)]
+            if cands and len(set(cands)) == 1:
+                amt_raw, amt_block = cands[0], block_for(cands[0] + "元")
+        if amt_raw:
+            add("invoice_total", amt_raw, fmt_money(parse_money(amt_raw)), amt_block or block_for(amt_raw))
+
+    # 补充入口放宽：出租车票带 8 位号码但缺金额时，上面 `if not present("invoice_total") and has_invoice_no` 外，
+    # 对文件名明确标注「XX.XX元-...发票.pdf」且正文能找到同一数字的 PDF 发票做「文件名+正文互证」兜底
+    if not present("invoice_total") and filename:
+        m_fn = re.search(r"([0-9]{1,5}\.[0-9]{2})\s*元", filename)
+        if m_fn and "发票" in filename and ("发票" in joined or inv_no_m):
+            fn_amt = m_fn.group(1)
+            if fn_amt in joined:
+                add("invoice_total", fn_amt, fmt_money(parse_money(fn_amt)), block_for(fn_amt))
 
     return out

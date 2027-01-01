@@ -61,6 +61,32 @@ VISION_PROMPT = (
     '"list_items":[{"item":"...","amount":"0.00"}],"tickets":[{"amount":"0.00"}]}'
 )
 
+MULTI_PAGE_VISION_PROMPT = (
+    "以下给你的是【同一个 PDF 文件】的连续多页图片（共 {n} 页，按顺序给出）。请把这 N 页当作【同一份完整文档】整体识读。\n"
+    "判断口径（非常重要）：\n"
+    "- 若多页共同组成一张多页行程单/费用清单（例如共3页第1~3页，合计金额在最后第 N 页）：doc_kind 填 itinerary 或 expense_list，invoice_total 只取全文档的【最终合计金额】，绝不能把每一页小计相加重复计数！明细行可汇总到 list_items（最多50条，只保留 item 与 amount 即可，不用逐行列超长字符串）。\n"
+    "- 若每一页（或其中若干页）各自是一张独立的发票/车票：doc_kind 填 invoice（或主要类型），invoice_no 填第一张发票号，invoice_total 填【各张不同发票价税合计之和（同一发票号只计一次）】，并把每张票的金额放进 tickets 数组 [{{\"amount\":\"...\"}}]。\n"
+    "- 其余字段规则与单页票据一致：只输出一个合法 JSON 对象，不要输出任何解释文字。\n"
+    '输出格式：{{"doc_kind":"invoice|itinerary|expense_list|paper_ticket|payment_flow|other","invoice_no":null,"invoice_total":"0.00","invoice_date":null,"buyer_title":null,'
+    '"transactions":[],"list_items":[{{"item":"摘要","amount":"0.00"}}],"tickets":[{{"amount":"0.00"}}]}}'
+)
+
+
+def extract_json_from_message(msg: dict) -> dict:
+    """只从模型的正式回答 content 中提取 JSON（避免误从思考过程 reasoning_content 抓片段）。"""
+    content = (msg.get("content") or "").strip()
+    if not content:
+        raise ValueError("AI 返回 content 为空（可能推理 token 超限截断）")
+    # 剥离可能的 ```json 代码围栏
+    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.I)
+    try:
+        return json.loads(content)
+    except Exception:
+        m = re.search(r"\{.*\}", content, re.S)
+        if not m:
+            raise ValueError(f"AI 未返回合法 JSON：{content[:120]}")
+        return json.loads(m.group(0))
+
 
 class CompareManager:
     def __init__(self, session_factory, cache_root: Path, cfg_getter):
@@ -235,7 +261,10 @@ class CompareManager:
         p = self._cache_fp(file_key)
         if p.is_file():
             try:
-                return json.loads(p.read_text(encoding="utf-8"))
+                d = json.loads(p.read_text(encoding="utf-8"))
+                # v2 缓存（low 推理档 + 8192 tokens + PDF多图版）才视为有效，且失败结果不缓存复用
+                if d.get("v") == 2 and d.get("result") and not d.get("error"):
+                    return d
             except Exception:
                 pass
         return {}
@@ -297,82 +326,116 @@ class CompareManager:
 
     def _recognize_one(self, item: dict, force: bool) -> dict:
         key = item["key"]
-        p = Path(item["path"])
         cfg = self.cfg_getter()
         ai = get_ai_config(cfg)
         t0 = time.time()
         rec: dict[str, Any] = {
+            "v": 2,
             "key": key, "model": ai.get("model", ""), "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         if not ai.get("api_key") or not ai.get("base_url"):
-            rec["error"] = "未配置 AI 模型 API，请先到「API 设置」配置"
-            self._write_cache(key, rec)
-            return rec
+            return {"key": key, "error": "未配置 AI 模型 API，请先到「API 设置」配置"}
 
-        # 控制图片尺寸上限避免 base64 过大，压缩成最长边 1600px 的 JPEG 以加速上传
+        # 多页 PDF：pages 列表按页给全；若 item 本身是 pdf 且未预渲染则现场渲染（带缓存）
+        page_paths: list[str] = list(item.get("pages") or [])
+        if not page_paths and item.get("format") == "pdf" and item.get("path"):
+            from audit.pdf_vision import render_pdf_pages_for_vision
+
+            page_paths = [pg["path"] for pg in render_pdf_pages_for_vision(item["path"], cfg)]
+        if not page_paths and item.get("path"):
+            page_paths = [item["path"]]
+
         import io
         from PIL import Image
 
+        b64_list: list[str] = []
         try:
-            with Image.open(p) as im:
-                im = im.convert("RGB")
-                max_side = 1600
-                if max(im.size) > max_side:
-                    scale = max_side / max(im.size)
-                    im = im.resize((int(im.width * scale), int(im.height * scale)), Image.LANCZOS)
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=88)
-                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            for pp in page_paths[:8]:
+                with Image.open(pp) as im:
+                    im = im.convert("RGB")
+                    max_side = 1600
+                    if max(im.size) > max_side:
+                        scale = max_side / max(im.size)
+                        im = im.resize((int(im.width * scale), int(im.height * scale)), Image.LANCZOS)
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=88)
+                    b64_list.append(base64.b64encode(buf.getvalue()).decode("ascii"))
         except Exception as exc:
-            rec["error"] = f"读取图片失败：{exc}"
-            self._write_cache(key, rec)
-            return rec
+            return {"key": key, "error": f"读取图片失败：{exc}"}
 
+        is_multi_page_pdf = bool(item.get("is_pdf_multi")) or len(b64_list) > 1
+        prompt_text = (
+            MULTI_PAGE_VISION_PROMPT.format(n=len(b64_list))
+            if is_multi_page_pdf
+            else VISION_PROMPT + "\n注意：若图片包含几十行明细表格（如多页行程单），list_items 只需精简汇总或保留前30条即可，invoice_total 务必准确读取票面总计，不要因输出过长被截断。"
+        )
+        content_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        for b64 in b64_list:
+            content_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+
+        # 单张/单份文档视觉识读：用 low 推理档（实测 2s 出结果，避免 4096+ 思考 token 撑爆 max_tokens）+ JSON 模式防截断
         payload = {
             "model": ai.get("model"),
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": VISION_PROMPT},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-            ]}],
-            "max_tokens": 2048,
+            "messages": [{"role": "user", "content": content_blocks}],
+            "max_tokens": 8192,
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_object"},
         }
-        req = urllib.request.Request(
-            str(ai["base_url"]).rstrip("/") + "/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + str(ai["api_key"])},
-            method="POST",
-        )
         last_err = ""
-        for attempt in range(2):
+        # 全局视觉接口并发上限 5：兼顾速度与订阅会员网关的频次保护（上游触发 model_cooldown 时还会自动退避等待）
+        if not hasattr(CompareManager, "_vision_sem"):
+            CompareManager._vision_sem = threading.Semaphore(5)
+        # 最多 6 次尝试：覆盖 400 参数降级（2次）+ 429 冷却退避重试（3~4次）
+        for attempt in range(6):
+            if "HTTP 400" in last_err and "response_format" in last_err and "response_format" in payload:
+                payload.pop("response_format", None)
+            elif "HTTP 400" in last_err and "reasoning_effort" in last_err and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort", None)
+            req = urllib.request.Request(
+                str(ai["base_url"]).rstrip("/") + "/chat/completions",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer " + str(ai["api_key"])},
+                method="POST",
+            )
+            retry_wait = 2.0
+            is_rate_limit = False
             try:
                 timeout = max(45, min(int(ai.get("timeout_sec", 90) or 90), 120))
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                with CompareManager._vision_sem:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
                 try:
                     from app.token_usage import record_usage_from_resp
                     record_usage_from_resp(data, "vision_compare")
                 except Exception:
                     pass
                 msg = (data.get("choices") or [{}])[0].get("message", {}) or {}
-                content = (msg.get("content") or "").strip() or (msg.get("reasoning_content") or "")
-                m = re.search(r"\{.*\}", content, re.S)
-                if not m:
-                    raise ValueError(f"AI 未返回 JSON：{content[:120]}")
-                raw = json.loads(m.group(0))
+                raw = extract_json_from_message(msg)
                 cleaned = self._clean_ai_result(raw)
                 rec["result"] = cleaned
                 rec["cost_ms"] = int((time.time() - t0) * 1000)
                 self._write_cache(key, rec)
                 return rec
             except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="replace")[:200]
+                body = exc.read().decode("utf-8", errors="replace")[:300]
                 last_err = f"HTTP {exc.code}：{body}"
+                if exc.code == 429 or "model_cooldown" in body or "rate_limit" in body:
+                    is_rate_limit = True
+                    # 会员订阅网关冷却通常几十秒：优先读 Retry-After，否则按 12/20/30 秒退避，不盲目 1 秒猛撞
+                    ra = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        retry_wait = max(8.0, min(float(ra), 60.0)) if ra else [12.0, 20.0, 30.0, 45.0][min(attempt, 3)]
+                    except Exception:
+                        retry_wait = 15.0
+                    # 若网关冷却长，可短暂提升等待以跨过 model_cooldown 窗口
+                    retry_wait = max(retry_wait, 12.0 + attempt * 6.0)
             except Exception as exc:
                 last_err = f"调用失败：{exc}"
-        rec["error"] = last_err
-        rec["cost_ms"] = int((time.time() - t0) * 1000)
-        self._write_cache(key, rec)
-        return rec
+                retry_wait = 3.0 if not is_rate_limit else retry_wait
+            if attempt < 5:
+                time.sleep(retry_wait)
+        # 错误不写缓存（避免下次复用坏缓存，下次自动重试）
+        return {"key": key, "error": last_err, "cost_ms": int((time.time() - t0) * 1000)}
 
     @staticmethod
     def _clean_ai_result(raw: dict) -> dict[str, Any]:

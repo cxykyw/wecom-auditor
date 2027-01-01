@@ -63,22 +63,34 @@ class RapidOCRLocal:
         return self._effective_use_gpu()
 
     def _engine_key(self):
-        return ("gpu" if self._effective_use_gpu() else "cpu", self.num_threads, self.gpu_mode)
+        # 显卡推理不依赖 CPU 线程数参数，key 不含 num_threads，避免不同 intra_threads 实例来回重建显卡引擎导致 DirectML 驱动崩溃
+        if self._effective_use_gpu() or self.gpu_mode != "off":
+            # 检查是否具备 GPU 推理后端（只建一个 GPU 引擎）
+            if self.gpu_mode != "off" and self.gpu_status().get("installed"):
+                return ("gpu",)
+        return ("cpu", self.num_threads)
+
+    @classmethod
+    def _get_infer_lock(cls):
+        # 全局唯一互斥锁：硬编码挂在基类 RapidOCRLocal 上，绝不按子类（如 HybridOCR）各自建锁！
+        import threading
+        base = RapidOCRLocal
+        if getattr(base, "_global_infer_lock", None) is None:
+            base._global_infer_lock = threading.RLock()
+        return base._global_infer_lock
 
     def _get_engine(self):
-        import threading
-        if not hasattr(RapidOCRLocal, "_engine_lock"):
-            RapidOCRLocal._engine_lock = threading.Lock()
-        with RapidOCRLocal._engine_lock:
+        with RapidOCRLocal._get_infer_lock():
+            pool = getattr(RapidOCRLocal, "_engine_pool", None)
+            if pool is None:
+                pool = {}
+                RapidOCRLocal._engine_pool = pool
             key = self._engine_key()
-            if RapidOCRLocal._rapid_instance is None or RapidOCRLocal._rapid_key != key:
-                eng = self._build_engine(self.gpu_mode != "off" and bool(self.gpu_status().get("installed")), self.num_threads)
-                RapidOCRLocal._rapid_instance = eng
-                note = RapidOCRLocal._fallback_note
-                actually_gpu = ("已启用" in note)
-                self._effective_gpu = actually_gpu
-                RapidOCRLocal._rapid_key = ("gpu" if actually_gpu else "cpu", self.num_threads, self.gpu_mode)
-            return RapidOCRLocal._rapid_instance
+            if key not in pool:
+                want_gpu = (key == ("gpu",))
+                eng = self._build_engine(want_gpu, 0 if want_gpu else self.num_threads)
+                pool[key] = eng  # 保持强引用，永不销毁重建，交给进程生命周期管理
+            return pool[key]
 
     @staticmethod
     def _build_engine(use_gpu: bool, num_threads: int = 0):
@@ -193,11 +205,8 @@ class RapidOCRLocal:
         return blocks, mean_conf
 
     def _run_local_raw(self, image_path: str) -> tuple[list[dict], float]:
-        import threading
-        if not hasattr(RapidOCRLocal, "_infer_lock"):
-            RapidOCRLocal._infer_lock = threading.Lock()
-        # 全局互斥锁保证同一时刻只有一个线程调用 OCR 引擎，杜绝多实例/多线程并发导致 DirectML 驱动崩溃
-        with RapidOCRLocal._infer_lock:
+        # 全局可重入互斥锁保证同一时刻只有一个线程调用 OCR 引擎，杜绝多实例/多线程并发导致 DirectML 驱动崩溃
+        with self._get_infer_lock():
             engine = self._get_engine()
             try:
                 res, _ = engine(str(Path(image_path).resolve()))
@@ -258,8 +267,11 @@ class RapidOCRLocal:
         import numpy as np
 
         arr = np.array(image.convert("RGB"))[:, :, ::-1]
-        engine = cls._get_engine()
-        res, _ = engine(arr)
+        with RapidOCRLocal._get_infer_lock():
+            if not hasattr(RapidOCRLocal, "_ui_ocr_inst") or RapidOCRLocal._ui_ocr_inst is None:
+                RapidOCRLocal._ui_ocr_inst = RapidOCRLocal({"ocr": {"use_gpu": "auto"}})
+            engine = RapidOCRLocal._ui_ocr_inst._get_engine()
+            res, _ = engine(arr)
         out: list[tuple[int, int, int, int, str]] = []
         for box, text, score in res or []:
             txt = str(text).strip()
