@@ -150,6 +150,90 @@ def _file_md5(path: Path) -> str:
     return h.hexdigest()
 
 
+def extract_declared_attachment_count(full_text: str, nodes: list[dict] | None = None) -> int:
+    """从 UIA 文本中提取页面声明的附件总数（如「附件（19）」「附件(11)」「共 19 个附件」「附件 19」）。
+
+    严格只匹配「附件」标签附近的数字，避免把「共7页」「3笔行程」误判为附件数；找不到返回 0（未知）。
+    """
+    raw = full_text or ""
+    patterns = [
+        r"附件\s*[（(]\s*(\d{1,3})\s*[)）]",
+        r"(?:共|合计)\s*(\d{1,3})\s*个\s*(?:附件|文件)",
+        r"附件\s+(\d{1,3})\b",
+        r"[）)]\s*(\d{1,3})\s*个\s*(?:附件|文件)",
+    ]
+    # 优先匹配带「附件」括号计数的标准形式，且排除「附件（发票」「附件（收款」等非数字场景（\d 已限定）
+    for p in patterns:
+        for m in re.finditer(p, raw):
+            n = int(m.group(1))
+            if 1 <= n <= 200:
+                return n
+    # 有些控件把「附件」和「(19)」拆成相邻两个节点
+    if nodes:
+        names = [str(nd.get("name") or "").strip() for nd in nodes]
+        for i, nm in enumerate(names):
+            if nm in ("附件", "凭证附件", "费用附件") and i + 1 < len(names):
+                m2 = re.fullmatch(r"[（(]\s*(\d{1,3})\s*[)）]", names[i + 1])
+                if m2:
+                    return int(m2.group(1))
+    return 0
+
+
+def match_cached_attachments_by_time_window(
+    decl_count_target: int,
+    already_paths: list[str],
+    cache_index: dict,
+    submit_time: str = "",
+    limit_window_minutes: int = 120,
+) -> list[Path]:
+    """完整性保险：当 UIA 只读到部分文件名、但页面声明有 N 个附件时，按提交时间窗从企微缓存找同批原件。
+
+    策略极其保守：
+    - 只取单据提交前 120 分钟到提交后 30 分钟之间落盘的文件（同一批上传的附件落盘时间高度集中）；
+    - 排除已被本单使用的路径与 Temp 临时文件；
+    - 只有当「候选文件恰好收敛成一组高度密集簇，且数量刚好补齐缺口」时才采用，否则返回空避免误塞。
+    """
+    sub_ts = _parse_ts(submit_time)
+    if sub_ts is None:
+        return []
+    used = {str(p).lower() for p in already_paths}
+    lo_ts = sub_ts - limit_window_minutes * 60
+    hi_ts = sub_ts + 30 * 60
+    now_ts = time.time()
+    need = max(0, decl_count_target - len(already_paths))
+    if need <= 0:
+        return []
+
+    pool: list[tuple[float, Path]] = []
+    for entries in cache_index.values():
+        for item in entries:
+            try:
+                p, sz, mt = (Path(item[0]), int(item[1]), float(item[2])) if len(item) >= 3 else (Path(item[0]), int(item[1]), item[0].stat().st_mtime)
+            except Exception:
+                continue
+            if str(p).lower() in used or p.parent.name.lower() == "temp" or sz <= 0:
+                continue
+            if p.suffix.lower() not in SAFE_CACHE_EXTS:
+                continue
+            if lo_ts <= mt <= min(hi_ts, now_ts + 120):
+                pool.append((mt, p))
+    if not pool:
+        return []
+    pool.sort(key=lambda x: abs(x[0] - sub_ts))
+    # 看距离提交时间最近的簇：若最近的 N 个文件的时间跨度在 20 分钟以内且数量恰好等于缺口，可信度最高
+    cluster = pool[: max(need, min(len(pool), need * 3))]
+    if len(pool) == need:
+        return [p for _, p in pool[:need]]
+    top_need = pool[:need]
+    if top_need and (top_need[-1][0] - top_need[0][0]) <= 15 * 60:
+        # 再检查第 N+1 个是否与它们也挤在同一分钟（太挤说明多份单据同时上传，歧义大则不补）
+        if len(pool) > need and abs(pool[need][0] - top_need[-1][0]) < 20:
+            return []
+        return [p for _, p in top_need]
+    _ = cluster
+    return []
+
+
 def match_cached_attachment_strict(
     decl: dict,
     cache_files: list[tuple[Path, int, float]] | list[tuple[Path, int]] | list[Path],
@@ -623,6 +707,7 @@ def parse_windows_detail(nodes: list[dict], full_text: str = "") -> dict:
         "reason": reason,
         "kv": kv,
         "declared_attachments": declared,
+        "declared_attachment_count": extract_declared_attachment_count(full_text, nodes),
         "flow": flow,
         "flow_lines": flow_lines,
         "full_text": full_text,
@@ -656,6 +741,10 @@ def merge_parsed_snapshots(snaps: list[dict]) -> dict:
             merged["card_title"] = p["card_title"]
     merged["kv"] = kv
     merged["declared_attachments"] = declared
+    # 声明附件总数：取各屏读到的最大值（附件栏展开后计数值不会减少）
+    merged["declared_attachment_count"] = max(
+        [int(p.get("declared_attachment_count") or 0) for p in snaps] or [0]
+    )
     # 合并各屏「审批流程」行（处理跨屏重叠），比单纯取最长一屏更完整
     if any(p.get("flow_lines") for p in snaps):
         merged["flow"] = parse_flow_lines(["审批流程"] + merge_flow_line_chunks([p.get("flow_lines") or [] for p in snaps]))
@@ -2877,6 +2966,32 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 snaps.append(parse_windows_detail(nd, ft))
 
             screenshot_paths = _capture_stepwise_screens(detail_hwnd, guard, shots_dir, ext_id0, on_snap, max_screens=3)
+            # 附件完整性保险 ①：若页面声明的附件总数 > 已读到的文件名个数，继续向下滚屏补读附件名单（最多再滚 12 屏）
+            declared_cnt = max(int(s.get("declared_attachment_count") or 0) for s in snaps) if snaps else 0
+            stagnant = 0
+            prev_name_cnt = len({d["name"] for s in snaps for d in (s.get("declared_attachments") or [])})
+            for _extra in range(12):
+                cur_names = {d["name"] for s in snaps for d in (s.get("declared_attachments") or [])}
+                if not declared_cnt or len(cur_names) >= declared_cnt or stagnant >= 2:
+                    break
+                guard()
+                if not win32gui.IsWindow(detail_hwnd):
+                    break
+                prev_sig = _visible_anchor_y(_read_detail_uia(_get_render_hwnd(detail_hwnd), *win32gui.GetWindowRect(detail_hwnd)[:2])[1])
+                _wheel_step_at_neutral(detail_hwnd, -220)
+                time.sleep(0.45)
+                rh_e = _get_render_hwnd(detail_hwnd)
+                ft_e, nd_e = _read_detail_uia(rh_e, *win32gui.GetWindowRect(detail_hwnd)[:2]) if rh_e else ("", [])
+                cid_e = extract_approval_no(nd_e, ft_e)
+                if cid_e and cid_e != ext_id0:
+                    break
+                snaps.append(parse_windows_detail(nd_e, ft_e))
+                new_name_cnt = len({d["name"] for s in snaps for d in (s.get("declared_attachments") or [])})
+                stagnant = (stagnant + 1) if new_name_cnt <= prev_name_cnt else 0
+                prev_name_cnt = new_name_cnt
+                new_sig = _visible_anchor_y(nd_e)
+                if prev_sig is not None and new_sig == prev_sig and stagnant >= 2:
+                    break
             # 仅合并与 ext_id0 编号一致的快照（彻底防止串单）
             valid_snaps = [p for p in snaps if (p.get("external_approval_id") or "") in ("", ext_id0)]
             parsed = merge_parsed_snapshots(valid_snaps) if valid_snaps else parse_windows_detail(nd_now, ft_now)
@@ -2899,6 +3014,30 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 lambda m, eid=ext_id0: heartbeat(f"[新审批中 {eid}] {m}"),
                 submit_time=parsed.get("submit_time") or "",
             )
+            # 附件完整性保险 ②：实际拿到的原件数少于页面声明的附件总数时，按提交时间窗从企微缓存补齐漏读文件名的原件
+            target_cnt = int(parsed.get("declared_attachment_count") or len(parsed.get("declared_attachments") or []))
+            if target_cnt and len(biz_files) < target_cnt:
+                # 若声明数来自更早期的屏幕、而最终 merged declared 更多，以 max 为准
+                target_cnt = max(target_cnt, len(parsed.get("declared_attachments") or []))
+            if target_cnt and len(biz_files) < target_cnt:
+                got_paths = [b.get("path", "") for b in biz_files]
+                extra_cached = match_cached_attachments_by_time_window(
+                    target_cnt, got_paths, cache_index, submit_time=parsed.get("submit_time") or ""
+                )
+                for ep in extra_cached:
+                    safe_n = ep.name
+                    dst = job_dir / "downloads" / ext_id0 / safe_n
+                    if dst.exists():
+                        dst = job_dir / "downloads" / ext_id0 / (ep.stem + "_extra" + ep.suffix)
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(ep, dst)
+                        biz_files.append({"name": safe_n, "path": str(dst)})
+                        att_notes[safe_n] = "附件完整性保险：UIA未展开全部附件名，按页面声明总数从企微缓存同批时间簇补齐"
+                    except Exception:
+                        pass
+            if target_cnt and len(biz_files) < target_cnt:
+                heartbeat(f"⚠ 附件完整性提醒：{ext_id0} 页面声明 {target_cnt} 个附件，当前仅获取到 {len(biz_files)} 个，请人工确认是否遗漏。")
             # 下载附件后再做一次编号确认（若下载中窗口被切换，不写入错误单据）
             rh_chk2 = _get_render_hwnd(detail_hwnd)
             ft_chk2, nd_chk2 = _read_detail_uia(rh_chk2, *win32gui.GetWindowRect(detail_hwnd)[:2]) if rh_chk2 else ("", [])
