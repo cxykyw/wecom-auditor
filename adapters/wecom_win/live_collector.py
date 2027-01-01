@@ -1885,9 +1885,29 @@ def _match_cached_original(decl: dict, cache_index: dict[str, list[tuple[Path, i
 
 def _save_status(job_dir: Path, st: dict):
     st["updated_at"] = time.time()
-    tmp = job_dir / "status.json.tmp"
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, job_dir / "status.json")
+    # 加进程内锁 + 重试退避，避免与前端轮询读取 status.json 或心跳写入冲突导致 os.replace 报 WinError 5
+    lock = getattr(_save_status, "_lock", None)
+    if lock is None:
+        import threading as _th
+        lock = _th.Lock()
+        _save_status._lock = lock
+    payload = json.dumps(st, ensure_ascii=False, indent=2)
+    with lock:
+        for attempt in range(8):
+            tmp = job_dir / f"status.{os.getpid()}.{attempt % 2}.tmp"
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, job_dir / "status.json")
+                return
+            except PermissionError:
+                time.sleep(0.08 * (attempt + 1))
+            except Exception:
+                time.sleep(0.05)
+        # 最终兜底直接覆盖写
+        try:
+            (job_dir / "status.json").write_text(payload, encoding="utf-8")
+        except Exception:
+            pass
 
 
 class _FetchJournal:
@@ -2339,7 +2359,72 @@ def _enqueue_live_prewarm(entry: dict, job_dir: Path):
     _PREWARM_Q.put({"files": files})
 
 
-def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 2.4, run_id: str = "", trigger: str = "manual_fetch") -> dict:
+def _switch_to_processed_menu(main_hwnd: int, ocr, tess_dir: str, guard, heartbeat) -> bool:
+    """在审批应用内把左侧菜单从「待处理」切换到「已处理」（用于抓取历史已审批完的单据）。"""
+    # 先通过原生 UIA 精确找左侧菜单「已处理」TextControl（不吃缩放/分辨率影响，绝不点到其它标签）
+    try:
+        from uiautomation import uiautomation as uia
+        import win32gui as _wg
+
+        rhs = []
+        _wg.EnumChildWindows(main_hwnd, lambda c, a: (a.append(c) if _wg.GetClassName(c) == "Chrome_RenderWidgetHostHWND" else None) or True, rhs)
+        for rh in rhs:
+            root = uia.ControlFromHandle(rh)
+            found = []
+
+            def _walk(c, depth=0):
+                if depth > 8 or found:
+                    return
+                try:
+                    nm = c.Name
+                    ct = c.ControlTypeName
+                    r = c.BoundingRectangle
+                    if ct == "TextControl" and nm == "已处理" and r.right - r.left < 100 and r.top - r.bottom < -10:
+                        found.append(((r.left + r.right) // 2, (r.top + r.bottom) // 2))
+                        return
+                    for ch in c.GetChildren():
+                        _walk(ch, depth + 1)
+                except Exception:
+                    pass
+
+            _walk(root)
+            if found:
+                cx, cy = found[0]
+                heartbeat("切换到左侧「已处理」列表（抓取历史审批完的单据）…")
+                _physical_click_screen(cx, cy)
+                time.sleep(2.5)
+                return True
+    except Exception:
+        pass
+
+    # 回退 OCR 定位「已处理」（要求在左侧菜单栏 x < 160 且独立成词）
+    for _ in range(2):
+        guard()
+        im = _print_window(main_hwnd)
+        ml, mt, _, _ = win32gui.GetWindowRect(main_hwnd)
+        lines = _ocr_lines_2x(im, ocr, tess_dir)
+        hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if l < 160 and txt.strip().replace(" ", "") == "已处理"]
+        if not hits:
+            # 宽松一点：左侧区域以「已处理」开头且不含其它长文本
+            hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if l < 160 and txt.strip().startswith("已处理") and len(txt.strip()) <= 6]
+        if hits:
+            l, t, rr, bb, _ = sorted(hits, key=lambda x: x[1])[0]
+            _click_main_rel((l + min(rr, l + 60)) // 2, (t + bb) // 2)
+            time.sleep(2.5)
+            heartbeat("已通过视觉定位切换到左侧「已处理」列表…")
+            return True
+        # 可能还没进入审批应用，先尝试点「待处理」进入审批应用
+        thit = next(((l, t, rr, bb) for (l, t, rr, bb, txt) in lines if l < 160 and txt.strip().startswith("待处理")), None)
+        if thit:
+            l, t, rr, bb = thit
+            _click_main_rel((l + 20), (t + bb) // 2)
+            time.sleep(2.5)
+            continue
+        break
+    return False
+
+
+def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: float = 2.4, run_id: str = "", trigger: str = "manual_fetch", scope: str = "pending_only") -> dict:
     _require_windows()
     import win32gui
 
@@ -2708,34 +2793,40 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
 
             return _find_pending_list_target()
 
-        # 解析待处理列表中的所有「审批中」行坐标，返回 (cy, cx) 列表（cx/cy 为屏幕绝对坐标）
-        def _get_pending_rows() -> list[tuple[int, int]]:
+        # 解析列表中的所有状态行坐标（默认只取「审批中」行；历史/不限状态模式下包含已通过/已同意/已驳回等所有单据行），
+        # 返回 (cy, cx) 列表（cx/cy 为屏幕绝对坐标）
+        def _get_pending_rows(allow_all_status: bool = False) -> list[tuple[int, int]]:
             rows: list[tuple[int, int]] = []
-            if list_state.get("mode") == "uia":
-                rh_use = list_state.get("rh") or pending_list_rh
+            row_status_words = {"审批中", "已通过", "已同意", "已驳回", "已撤回", "已完成", "已撤销"} if allow_all_status else {"审批中"}
+            rh_candidates = list_state.get("rh") or pending_list_rh or 0
+            if rh_candidates:
                 try:
-                    r0 = win32gui.GetWindowRect(rh_use)
-                    _, nds = _read_detail_uia(rh_use, r0[0], r0[1])
+                    r0 = win32gui.GetWindowRect(rh_candidates)
+                    _, nds = _read_detail_uia(rh_candidates, r0[0], r0[1])
                     for n in nds:
-                        if n.get("name") == "审批中" and _has_rect(n.get("rect") or []):
+                        nm = (n.get("name") or "").strip()
+                        # 注意：只匹配独立状态胶囊节点，排除「审批流程」区或标题合并文本；rect 是相对 render 坐标（见 _read_detail_uia）
+                        if nm in row_status_words and _has_rect(n.get("rect") or []):
                             rr = n["rect"]
-                            cy = int(round(r0[1] + (rr[1] + rr[3]) / 2))
-                            cx = int(r0[0] + max(45, rr[0] - 45))
-                            rows.append((cy, cx))
+                            # 换算为屏幕绝对坐标（rect 是相对 rh 左上角的偏移），后续点击直接用绝对屏幕坐标
+                            cy_abs = int(round(r0[1] + (rr[1] + rr[3]) / 2))
+                            cx_abs = int(round(r0[0] + max(45, rr[0] - 45)))
+                            if 0 < (cy_abs - r0[1]) < (r0[3] - r0[1]) and 0 < (cx_abs - r0[0]) < (r0[2] - r0[0]):
+                                rows.append((cy_abs, cx_abs))
                 except Exception:
                     rows = []
             if not rows:
-                # OCR 模式：在主窗口找审批中卡片行
+                # OCR 模式：在主窗口列表区域找状态胶囊行
                 lines, ml, mt, _ = _main_ocr()
-                hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if "审批中" in txt and l > 165]
+                kw = row_status_words if allow_all_status else {"审批中"}
+                hits = [(l, t, rr, bb, txt) for (l, t, rr, bb, txt) in lines if any(w in txt for w in kw) and l > 165]
                 hits.sort(key=lambda x: x[1])
                 for (l, t, rr, bb, txt) in hits:
                     cy = mt + (t + bb) // 2
-                    # 点击该行标题区域（若整行合并了状态词，点行中间偏左的位置）
                     row_w = max(40, min(rr - l, 260))
                     cx = ml + l + int(row_w * 0.35)
                     if rows and abs(rows[-1][0] - cy) < 40:
-                        continue  # 同一行多个块去重
+                        continue
                     rows.append((cy, cx))
             return rows
 
@@ -2750,12 +2841,24 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             _save_status(job_dir, st)
             return st
 
-        pending_rows = _get_pending_rows()
+        scope_norm = scope if scope in ("pending_only", "history_done", "all_status") else "pending_only"
+        list_phase = "pending"  # 当前遍历的列表阶段："pending"（待处理）| "history"（已处理）
+
+        # 若明确指定只抓「已处理」历史单，直接切到左侧「已处理」列表
+        if scope_norm == "history_done":
+            list_phase = "history"
+            _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
+            time.sleep(1.5)
+
+        pending_rows = _get_pending_rows(allow_all_status=(list_phase == "history"))
         m_tot = re.search(r"待处理\s*(\d+)", w_full or "")
         if m_tot:
             official_pending_total = int(m_tot.group(1))
+        if list_phase == "history":
+            # 历史模式不做「库中审批中是否全覆盖」的状态清理（只抓了部分历史单，绝不能把其它审批中单误标已审批）
+            official_pending_total = 0
 
-        if not pending_rows and official_pending_total == 0:
+        if not pending_rows and official_pending_total == 0 and list_phase != "history":
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_NEW",
                 "count": 0, "run_id": run_id,
@@ -2768,7 +2871,17 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 _user32().PostMessageW(dh, 0x0010, 0, 0)
             return st
 
-        # 点开第一行待处理单据
+        # 点开第一行待处理单据（历史模式下若「已处理」为空也正常结束）
+        if list_phase == "history" and not pending_rows:
+            st.update({
+                "running": False, "done": True, "ok": True, "stage": "NO_NEW",
+                "count": 0, "run_id": run_id,
+                "message": "官方「已处理」列表未识别到可点击的历史单据（可能暂无已处理记录）。",
+            })
+            journal.safe_finish("COMPLETED", st["message"], "no_new", extra_stats={"new_collected": 0})
+            _save_status(job_dir, st)
+            return st
+
         if not pending_rows:
             st.update({
                 "running": False, "done": True, "ok": True, "stage": "NO_CARDS",
@@ -2814,7 +2927,8 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             journal.safe_finish("PARTIAL", st["message"], "detail_open_failed", level="WARN", is_error=True, extra_stats={"official_pending_total": official_pending_total})
             _save_status(job_dir, st)
             return st
-        heartbeat(f"已通过官方「待处理」列表打开审批详情（待办 {official_pending_total or len(pending_rows)} 张），开始按顺序检查…")
+        cur_list_label = "「已处理」列表（历史单复核）" if list_phase == "history" else "「待处理」列表"
+        heartbeat(f"已通过官方{cur_list_label}打开审批详情（当前共 {len(pending_rows)} 行），开始按顺序检查…")
         detail_hwnds_to_close.add(detail_hwnd)
         time.sleep(3.5)
 
@@ -2828,7 +2942,7 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         # 详情页在「待处理」模式下用底部「>」依次遍历未完结待审单（已通过/驳回不在其中）。
         # 每次操作锁定同一个 detail_hwnd 句柄，截图与 UIA 都只从这个句柄读取，并做编号一致性校验。
         scanned_pages = 0
-        max_scanned_pages = max(50, max_cards * 5)
+        max_scanned_pages = max(50, max_cards * 6)
         skipped_done = 0
         synced_status = 0
 
@@ -2878,10 +2992,17 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
 
             status0 = extract_detail_status(nd_now) or parse_windows_detail(nd_now, ft_now)["status"]
             scanned_pages += 1
-            if status0 == "审批中" or not status0:
+            if (list_phase == "pending") and (status0 == "审批中" or not status0):
                 seen_pending_in_official.add(ext_id0)
 
-            action, reason = decide_scan_action(ext_id0, status0, existing_pending_ids, existing_ids, set(catalog.keys()))
+            # 历史列表阶段：遇到本次已抓编号（回绕）才停；否则无论库里有没有、是什么状态都纳入复核抓取
+            if list_phase == "history":
+                if ext_id0 in catalog:
+                    action, reason = "stop", f"单据 {ext_id0} 本次已采集过（历史列表遍历回绕），结束本列表抓取"
+                else:
+                    action, reason = "capture", f"历史单据 {ext_id0}（状态：{status0 or '未知'}）纳入复核抓取"
+            else:
+                action, reason = decide_scan_action(ext_id0, status0, existing_pending_ids, existing_ids, set(catalog.keys()))
 
             def _advance_or_stop(tail_msg: str) -> bool:
                 """翻到待处理下一页：先试记忆/固定坐标，翻不动再用像素扫描重新定位 > 按钮并更新缓存；翻不动才结束。"""
@@ -2928,7 +3049,77 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 reached_list_end = True
                 return True
 
+            def _fallback_open_history_row_from_list() -> bool:
+                """历史模式兜底：详情窗翻页失效时，回「已处理」列表点选尚未在本次 catalog 中的下一行。"""
+                nonlocal detail_hwnd, rh
+                # 切回主窗口列表页（把主窗口带到前台）
+                try:
+                    _user32().ShowWindow(main_hwnd, 9)
+                    _user32().SetForegroundWindow(main_hwnd)
+                except Exception:
+                    pass
+                time.sleep(1.2)
+                rows_all = _get_pending_rows(allow_all_status=True)
+                # 逐个点候选行，直到点开的详情编号不在本次 catalog 中
+                for (cy_r, cx_r) in rows_all[:12]:
+                    guard()
+                    _smart_click_screen(cx_r, cy_r, None, main_hwnd)
+                    for _ in range(12):
+                        time.sleep(0.5)
+                        cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
+                        if not cefs:
+                            continue
+                        cand_dh = max(cefs, key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(win32gui.GetWindowRect(h)))
+                        rh_c2 = _get_render_hwnd(cand_dh)
+                        if not rh_c2:
+                            break
+                        try:
+                            ft_c2, nd_c2 = _read_detail_uia(rh_c2, *win32gui.GetWindowRect(cand_dh)[:2])
+                        except Exception:
+                            continue
+                        nid_c2 = extract_approval_no(nd_c2, ft_c2)
+                        if nid_c2 and _looks_like_approval_detail(ft_c2, nd_c2, nid_c2):
+                            if nid_c2 in catalog:
+                                break  # 这一行已在本次抓过，试下一行
+                            # 找到了新行：关闭旧详情窗，切换到新详情窗
+                            for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
+                                if old_h != cand_dh:
+                                    _user32().PostMessageW(old_h, 0x0010, 0, 0)
+                            detail_hwnd = cand_dh
+                            rh = rh_c2
+                            detail_hwnds_to_close.add(detail_hwnd)
+                            time.sleep(1.5)
+                            return True
+                return False
+
             if action == "stop":
+                # 不限状态模式：待处理列表的新单抓完后若还没达到设定数量，自动接着切到「已处理」列表继续抓历史单
+                if scope_norm == "all_status" and list_phase == "pending" and len(catalog) < max_cards:
+                    list_phase = "history"
+                    official_pending_total = 0
+                    reached_list_end = False
+                    heartbeat(f"待处理新单已抓完（已抓 {len(catalog)} 张），按「不限状态」配置切换到「已处理」列表继续补齐至 {max_cards} 张…")
+                    for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
+                        _user32().PostMessageW(old_h, 0x0010, 0, 0)
+                    time.sleep(1.0)
+                    try:
+                        _user32().ShowWindow(main_hwnd, 9)
+                        _user32().SetForegroundWindow(main_hwnd)
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+                    _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
+                    time.sleep(2.0)
+                    rows_h = _get_pending_rows(allow_all_status=True)
+                    if rows_h and _fallback_open_history_row_from_list():
+                        continue
+                    st["message"] = f"待处理新单已采完，且「已处理」列表无更多单据（本次共采集 {len(catalog)} 张）。"
+                    break
+                if list_phase == "history":
+                    # 历史列表回绕/到底
+                    st["message"] = f"{reason}（本次共采集 {len(catalog)} 张单据）"
+                    heartbeat(st["message"])
+                    break
                 # 官方待处理列表模式下：若官方页签显示还有待审数量未覆盖，继续翻完待处理列表，防止漏掉夹在中间的已抓单之后的新单
                 if official_pending_total and len(seen_pending_in_official) < official_pending_total:
                     heartbeat(f"单据 {ext_id0} 已抓取过，继续检查官方待处理列表后续项（已见 {len(seen_pending_in_official)}/{official_pending_total}）…")
@@ -3051,10 +3242,13 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 ["来源：Windows 企业微信只读详情（分段 UIA 原文）"]
                 + [f"{k}：{v}" for k, v in (parsed.get("kv") or {}).items()]
             )
+            if status0:
+                parsed["status"] = status0
             entry = build_catalog_entry(parsed, biz_files, screenshot_paths, transcript_text)
             entry["approval_id"] = ext_id0
             catalog[ext_id0] = entry
-            seen_pending_in_official.add(ext_id0)
+            if list_phase == "pending":
+                seen_pending_in_official.add(ext_id0)
             # 后台边抓边入库：立即把本单（已下载完整附件）交给本地解析+规则核验出金额，与下一单的抓取同时进行。
             # 附件完整性门禁：本单只有入库跑完变成 AUDIT_DONE/MANUAL_REVIEW 后，纯 AI 才会启动（本单附件已全量齐全）。
             import threading as _bg_th
@@ -3079,15 +3273,60 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 "processed": scanned_pages,
                 "stage": "COLLECTING",
                 "count": len(catalog),
-                "message": f"已采集 {len(catalog)} 张审批中新单（{parsed.get('card_title', '')} {ext_id0}，附件原件 {len(biz_files)}/{len(parsed['declared_attachments'])}）",
+                "message": f"已采集 {len(catalog)} 张单据（{parsed.get('card_title', '')} {ext_id0}，状态：{parsed.get('status') or '未知'}，附件原件 {len(biz_files)}/{len(parsed['declared_attachments'])}）",
             })
             _save_status(job_dir, st)
 
             if len(catalog) >= max_cards:
-                st["message"] = f"已达到本次抓取上限（{max_cards} 张新审批中单据）。"
+                st["message"] = f"已达到本次抓取上限（{max_cards} 张单据）。"
+                break
+
+            if list_phase == "history":
+                # 历史列表优先用详情「>」翻页；翻不动时回「已处理」列表点击下一行未抓过的单据
+                moved = False
+                try:
+                    # 复用 _advance_or_stop 做一次轻量翻页检测，但不在它内部直接终止外层循环
+                    before_ids = set(catalog.keys())
+                    tail_tip = f"历史列表已检查完（本次采集 {len(catalog)} 张）。"
+                    # 临时清 reached_list_end 标记
+                    reached_list_end = False
+                    stop_flag = _advance_or_stop(tail_tip)
+                    if not stop_flag and not reached_list_end:
+                        moved = True
+                    else:
+                        reached_list_end = False
+                except Exception:
+                    pass
+                if moved:
+                    time.sleep(1.0)
+                    continue
+                # 翻页不动 -> 回列表点击下一行
+                heartbeat("详情翻页无下一页，返回「已处理」列表继续选取下一张历史单…")
+                if _fallback_open_history_row_from_list():
+                    continue
+                st["message"] = f"已遍历完「已处理」列表可访问的历史单据（本次共采集 {len(catalog)} 张）。"
                 break
 
             if _advance_or_stop(f"已采集完当前列表内的新待审单据（本次新采集 {len(catalog)} 张）。"):
+                # 不限状态模式：待处理翻到底了但还不够数量，切到「已处理」补齐
+                if scope_norm == "all_status" and list_phase == "pending" and len(catalog) < max_cards:
+                    list_phase = "history"
+                    official_pending_total = 0
+                    reached_list_end = False
+                    for old_h in list(_find_windows_by_class("ApprovalCefBrowserWindow")):
+                        _user32().PostMessageW(old_h, 0x0010, 0, 0)
+                    time.sleep(1.0)
+                    try:
+                        _user32().ShowWindow(main_hwnd, 9)
+                        _user32().SetForegroundWindow(main_hwnd)
+                    except Exception:
+                        pass
+                    _switch_to_processed_menu(main_hwnd, ocr, tess_dir, guard, heartbeat)
+                    time.sleep(2.0)
+                    if _fallback_open_history_row_from_list():
+                        continue
+                    st["message"] = f"待处理与已处理列表均已检查完（本次共采集 {len(catalog)} 张）。"
+                    break
                 break
             time.sleep(1.0)
 
@@ -3097,8 +3336,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
         # 安全约束：只有真正覆盖了官方待办总数（或官方列表为空）时才隐藏其它旧单；
         # 绝不能因为单次翻页按钮点不动（reached_list_end）就把其余未看到的待办误判成已审批而隐藏！
         full_coverage = (
-            (official_pending_total > 0 and len(seen_pending_in_official) >= official_pending_total)
-            or (official_pending_total == 0 and not catalog and not seen_pending_in_official)
+            scope_norm == "pending_only" and (
+                (official_pending_total > 0 and len(seen_pending_in_official) >= official_pending_total)
+                or (official_pending_total == 0 and not catalog and not seen_pending_in_official)
+            )
         )
         if full_coverage:
             inactive_marked = _mark_inactive_pending_in_db(db_path, seen_pending_in_official)
@@ -3200,8 +3441,9 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             s.commit()
 
         res = runner.run(run_id=run_id, trigger=trigger if trigger != "manual_fetch" else "win_live_readonly", inject_transient_fault=False)
+        scope_desc = {"pending_only": "审批中新单", "history_done": "历史已处理单", "all_status": "不限状态单据"}.get(locals().get("scope_norm", "pending_only"), "单据")
         final_msg = (
-            f"真实只读采集完成：本次新采集 {len(catalog)} 张审批中单据，规则核验与报告已生成"
+            f"真实只读采集完成：本次采集 {len(catalog)} 张{scope_desc}，规则核验与报告已生成"
             + (f"；另有 {inactive_marked} 张已完结旧单已归档隐藏" if inactive_marked else "")
             + "。"
         )
@@ -3264,8 +3506,9 @@ def main():
     parser.add_argument("--interval", type=float, default=2.4)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--trigger", default="manual_fetch")
+    parser.add_argument("--scope", default="pending_only", choices=["pending_only", "history_done", "all_status"])
     args = parser.parse_args()
-    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval, run_id=args.run_id, trigger=args.trigger)
+    run_collect(Path(args.job_dir), args.job_id, max_cards=args.max_cards, interval_sec=args.interval, run_id=args.run_id, trigger=args.trigger, scope=args.scope)
 
 
 if __name__ == "__main__":

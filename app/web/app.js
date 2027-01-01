@@ -193,9 +193,19 @@ async function startLiveFetch() {
     clearTimeout(liveFetchClearTimer);
     btn.disabled = true;
     btn.textContent = '抓取中…';
-    stEl.textContent = isWin ? '后台只读抓取真实审批中，请勿操作企业微信界面…' : '正在启动，抓取期间请勿遮挡企业微信窗口…';
-    const res = await postJson('/api/mac-wecom/fetch', { max_cards: isWin ? 10 : 20 });
-    if (isWin) toast('已开始后台只读采集真实审批单（默认最多 10 张），期间请勿点击企业微信窗口', 7000);
+    stEl.textContent = isWin ? '后台只读抓取企业微信审批单，请勿操作企业微信界面…' : '正在启动，抓取期间请勿遮挡企业微信窗口…';
+    let fcBody = {};
+    if (isWin) {
+      try {
+        const fcv = await api('/api/fetch-config');
+        fcBody = { scope: (fcv.config || {}).scope || 'pending_only', max_cards: (fcv.config || {}).max_cards || 10 };
+      } catch (e) { fcBody = { scope: 'pending_only', max_cards: 10 }; }
+    }
+    const res = await postJson('/api/mac-wecom/fetch', isWin ? fcBody : { max_cards: 20 });
+    if (isWin) {
+      const scopeTxt = fcBody.scope === 'history_done' ? `历史已处理单（最多 ${fcBody.max_cards} 张）` : (fcBody.scope === 'all_status' ? `不限状态单据（最多 ${fcBody.max_cards} 张）` : `审批中新单（最多 ${fcBody.max_cards} 张）`);
+      toast(`已开始后台抓取：${scopeTxt}，期间请勿点击企业微信窗口`, 6500);
+    }
     pollLiveFetch(res.job_id);
   } catch (e) {
     btn.disabled = false;
@@ -226,6 +236,11 @@ function pollLiveFetch(jobId) {
       if (st.ok && st.run_id && (st.count || 0) > 0) {
         state.runId = st.run_id;
         state.selectedApprovalId = '';
+        // 若本次是非「待处理」增量抓取（含历史已通过单据），自动切到「本批次」标签让用户直接看到
+        if (st.scope && st.scope !== 'pending_only') {
+          state.filter = 'batch';
+          document.querySelectorAll('.fp').forEach(b => b.classList.toggle('active', b.dataset.filter === 'batch'));
+        }
         await loadRunsSelect(st.run_id);
         await refreshAll();
       } else if (st.ok) {
@@ -256,7 +271,9 @@ async function refreshAll() {
   const ov = await api('/api/overview?run_id=' + encodeURIComponent(state.runId)).catch(() => ({ run_id: state.runId, counts: {} }));
   renderRunnerAndKpis(ov);
   // 校验当前选中的单据是否仍在待审列表中（如果已变成已通过/已驳回则从右侧清掉并自动选第一条）
-  const listParams = new URLSearchParams({ pending_only: '1', filter: state.filter || 'all', q: state.search || '' });
+  const isBatch = state.filter === 'batch';
+  const listParams = new URLSearchParams({ pending_only: isBatch ? '0' : '1', filter: isBatch ? 'all' : (state.filter || 'all'), q: state.search || '' });
+  if (isBatch && state.runId) listParams.set('run_id', state.runId);
   const curList = await api('/api/approvals?' + listParams.toString()).catch(() => ({ approvals: [] }));
   const stillPending = curList.approvals && curList.approvals.some(a => a.id === state.selectedApprovalId);
   if (!state.selectedApprovalId || !stillPending) {
@@ -267,7 +284,9 @@ async function refreshAll() {
 }
 
 async function autoSelectFirst() {
-  const params = new URLSearchParams({ pending_only: '1', filter: state.filter || 'all', q: state.search || '' });
+  const isBatch = state.filter === 'batch';
+  const params = new URLSearchParams({ pending_only: isBatch ? '0' : '1', filter: isBatch ? 'all' : (state.filter || 'all'), q: state.search || '' });
+  if (isBatch && state.runId) params.set('run_id', state.runId);
   const list = await api('/api/approvals?' + params.toString());
   if (list.approvals && list.approvals.length) {
     state.selectedApprovalId = list.approvals[0].id;
@@ -366,9 +385,52 @@ function downloadReport() {
 }
 
 async function loadApprovals() {
-  const params = new URLSearchParams({ pending_only: '1', filter: state.filter, q: state.search });
+  const isBatch = state.filter === 'batch';
+  const params = new URLSearchParams({ pending_only: isBatch ? '0' : '1', filter: isBatch ? 'all' : state.filter, q: state.search });
+  if (isBatch && state.runId) params.set('run_id', state.runId);
   const data = await api('/api/approvals?' + params.toString());
   renderApprovalList(data.approvals || []);
+}
+
+// ---------------- 抓取范围与数量设置弹窗 ----------------
+async function openFetchConfigModal() {
+  try {
+    const v = await api('/api/fetch-config');
+    const cfg = v.config || {};
+    document.getElementById('fcScopeSelect').value = cfg.scope || 'pending_only';
+    document.getElementById('fcMaxCardsInput').value = cfg.max_cards || 10;
+    document.getElementById('fetchConfigModal').style.display = 'flex';
+  } catch (e) {
+    toast('读取抓取设置失败：' + e.message, 4000);
+  }
+}
+
+function closeFetchConfigModal() {
+  document.getElementById('fetchConfigModal').style.display = 'none';
+}
+
+async function saveFetchConfig() {
+  const body = {
+    scope: document.getElementById('fcScopeSelect').value,
+    max_cards: parseInt(document.getElementById('fcMaxCardsInput').value || '10', 10),
+  };
+  try {
+    const r = await postJson('/api/fetch-config', body);
+    const cfg = (r && r.config) || body;
+    document.getElementById('fcScopeSelect').value = cfg.scope;
+    document.getElementById('fcMaxCardsInput').value = cfg.max_cards;
+    closeFetchConfigModal();
+    toast(`抓取设置已保存：${cfg.scope === 'history_done' ? '历史已处理单' : (cfg.scope === 'all_status' ? '不限状态' : '仅新审批中单')}，上限 ${cfg.max_cards} 张`, 3600);
+    return true;
+  } catch (e) {
+    toast('保存失败：' + e.message, 4000);
+    return false;
+  }
+}
+
+async function saveFetchConfigAndStart() {
+  const ok = await saveFetchConfig();
+  if (ok) startLiveFetch();
 }
 
 function approvalTitle(a) {
@@ -2040,6 +2102,7 @@ async function loadScheduleView(keepInputs) {
     if (!keepInputs) {
       document.getElementById('scEnabledInput').checked = !!cfg.enabled;
       document.getElementById('scMaxCardsInput').value = cfg.max_cards || 10;
+      if (document.getElementById('scScopeSelect')) document.getElementById('scScopeSelect').value = cfg.scope || 'pending_only';
       document.getElementById('scIntervalInput').value = cfg.interval_minutes || 60;
       scMode = cfg.mode || 'daily';
       scTimes = Array.isArray(cfg.times) && cfg.times.length ? [...cfg.times] : ['09:00'];
@@ -2156,6 +2219,7 @@ async function saveScheduleSettings(silent) {
     interval_minutes: parseInt(document.getElementById('scIntervalInput').value || '60', 10),
     weekdays: [...document.querySelectorAll('.sc-wd-cb:checked')].map(c => Number(c.value)),
     max_cards: parseInt(document.getElementById('scMaxCardsInput').value || '10', 10),
+    scope: document.getElementById('scScopeSelect') ? document.getElementById('scScopeSelect').value : 'pending_only',
   };
   try {
     const v = await postJson('/api/schedule', body);

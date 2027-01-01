@@ -41,6 +41,7 @@
         <div class="wb-bar-actions">
           <button id="schedulePill" class="schedule-pill" onclick="openScheduleModal()" title="点击查看或修改定时抓取计划">定时未开启</button>
           <span id="fetchStatus" class="wb-fetch-status"></span>
+          <button id="btnFetchConfig" class="btn btn-outline" style="font-size:12.5px;padding:5px 10px" onclick="openFetchConfigModal()" title="设置抓取历史已审批单或限定数量">抓取设置</button>
           <button id="btnFetchLive" class="wb-fetch-btn" onclick="startLiveFetch()">开始抓取</button>
           <button id="btnReport" class="wb-export-btn" onclick="downloadReport()">导出 Excel</button>
         </div>
@@ -54,6 +55,7 @@
               <button class="fp active" data-filter="all" onclick="setFilter('all', this)">全部</button>
               <button class="fp" data-filter="exception" onclick="setFilter('exception', this)">异常</button>
               <button class="fp" data-filter="review" onclick="setFilter('review', this)">待复核</button>
+              <button class="fp" data-filter="batch" onclick="setFilter('batch', this)" title="显示当前批次抓取的所有单据（含历史已通过核验单）">本批次</button>
             </div>
           </div>
           <div id="approvalList" class="approval-list"></div>
@@ -504,10 +506,18 @@
           </div>
 
           <div class="sc-row">
-            <label class="sc-lbl">单次抓取上限</label>
-            <div style="display:flex;align-items:center;gap:8px">
-              <input type="number" id="scMaxCardsInput" class="input" min="1" max="20" value="10" style="width:90px" />
-              <span class="small muted">张新审批单（只抓增量未采过的新单，已抓过的自动跳过）</span>
+            <label class="sc-lbl">抓取范围与数量</label>
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <select id="scScopeSelect" class="input" style="width:100%">
+                <option value="pending_only">仅抓「审批中」新单（增量，默认）</option>
+                <option value="history_done">抓「已处理」历史单据（复核历史金额与票据）</option>
+                <option value="all_status">不限状态（先抓新待审单，不足再抓已处理历史单补齐）</option>
+              </select>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="small muted">单次抓取数量上限</span>
+                <input type="number" id="scMaxCardsInput" class="input" min="1" max="50" value="10" style="width:80px" />
+                <span class="small muted">张（1~50）</span>
+              </div>
             </div>
           </div>
         </div>
@@ -533,6 +543,41 @@
           <div style="display:flex;gap:10px">
             <button type="button" class="btn btn-outline" onclick="closeScheduleModal()">关闭</button>
             <button type="button" class="btn btn-primary" id="btnSaveSchedule" onclick="saveScheduleSettings()">保存并生效</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 抓取设置弹窗（手动「开始抓取」的默认参数） -->
+  <div id="fetchConfigModal" class="modal-mask" style="display:none" onclick="if(event.target===this)closeFetchConfigModal()">
+    <div class="modal" style="max-width:480px">
+      <div class="modal-head">
+        <h3>抓取设置</h3>
+        <button class="modal-close" onclick="closeFetchConfigModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="sc-row" style="margin-bottom:14px">
+          <label class="sc-lbl">抓取范围</label>
+          <select id="fcScopeSelect" class="input" style="width:100%">
+            <option value="pending_only">仅抓未审批的新单（增量默认）</option>
+            <option value="history_done">抓历史已处理单据（复核金额与票据）</option>
+            <option value="all_status">不限状态（先抓新待审单，不足再抓历史单补齐）</option>
+          </select>
+          <div class="small muted" style="margin-top:5px;line-height:1.6">抓历史单据时，不论之前是否抓过、是否已审批通过，都会重新下载原件核验金额。抓回的单在左侧「本批次」标签中查看。</div>
+        </div>
+        <div class="sc-row" style="margin-bottom:14px">
+          <label class="sc-lbl">单次抓取数量</label>
+          <div style="display:flex;align-items:center;gap:8px">
+            <input type="number" id="fcMaxCardsInput" class="input" min="1" max="50" value="10" style="width:100px" />
+            <span class="small muted">张（1 ~ 50 张）</span>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
+          <button type="button" class="btn btn-outline" onclick="saveFetchConfigAndStart()">保存并立即开始抓取</button>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-outline" onclick="closeFetchConfigModal()">取消</button>
+            <button type="button" class="btn btn-primary" onclick="saveFetchConfig()">保存</button>
           </div>
         </div>
       </div>

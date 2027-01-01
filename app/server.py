@@ -343,10 +343,10 @@ def _scheduler_wecom_ready() -> tuple[bool, str]:
     return False, "当前平台不支持自动抓取"
 
 
-def _scheduler_trigger_fetch(max_cards: int, trigger: str) -> dict:
+def _scheduler_trigger_fetch(max_cards: int, trigger: str, scope: str | None = None) -> dict:
     proxy = Handler.__new__(Handler)
     if sys.platform == "win32":
-        return proxy._start_win_fetch_job({"max_cards": max_cards}, trigger=trigger)
+        return proxy._start_win_fetch_job({"max_cards": max_cards, **({"scope": scope} if scope else {})}, trigger=trigger)
     return proxy._start_mac_fetch_job({"max_cards": max_cards}, trigger=trigger)
 
 
@@ -866,6 +866,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(get_ai_settings_view(CTX.cfg))
             elif path == "/api/schedule":
                 self._send_json(_require_scheduler().view())
+            elif path == "/api/fetch-config":
+                from app.fetch_config import load_fetch_config
+
+                self._send_json({"config": load_fetch_config(CTX.cfg)})
             elif path == "/api/notify":
                 from app.notify import CHANNEL_NAMES, mask_url
 
@@ -993,6 +997,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(run_ai_connection_test(body or {}))
             elif path == "/api/schedule":
                 self._send_json(_require_scheduler().update_settings(body or {}))
+            elif path == "/api/fetch-config":
+                from app.fetch_config import save_fetch_config
+
+                clean_fc = save_fetch_config(CTX.cfg, body or {})
+                # 同步定时任务的默认 max_cards（若传了），保持两边默认一致；scope 只同步到定时任务配置
+                sc_patch = {}
+                if "max_cards" in (body or {}):
+                    sc_patch["max_cards"] = clean_fc["max_cards"]
+                if "scope" in (body or {}):
+                    sc_patch["scope"] = clean_fc["scope"]
+                if sc_patch:
+                    try:
+                        _require_scheduler().update_settings(sc_patch)
+                    except Exception:
+                        pass
+                self._send_json({"ok": True, "config": clean_fc})
             elif path == "/api/schedule/run-now":
                 self._send_json(_require_scheduler().trigger_now())
             elif path == "/api/notify":
@@ -1585,7 +1605,23 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            max_cards = max(1, min(int(body.get("max_cards", 10) or 10), 20))
+            from app.fetch_config import load_fetch_config, save_fetch_config
+
+            saved_fc = load_fetch_config(CTX.cfg)
+            # 请求体显式传了 max_cards/scope 则优先使用（并同步保存为默认配置，方便下次「开始抓取」沿用）；
+            # 未传（如旧页面缓存调用）时读取持久化配置。
+            req_body = dict(body or {})
+            if trigger == "manual_fetch" and ("max_cards" in req_body or "scope" in req_body):
+                fc_use = save_fetch_config(CTX.cfg, req_body)
+            else:
+                merged_fc = {
+                    "max_cards": req_body.get("max_cards", saved_fc["max_cards"]),
+                    "scope": req_body.get("scope", saved_fc["scope"]),
+                }
+                from app.fetch_config import normalize_fetch_config
+                fc_use = normalize_fetch_config(merged_fc)
+            max_cards = int(fc_use["max_cards"])
+            scope = str(fc_use["scope"])
             job_id = "winfetch_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
             run_id = "run_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
             job_dir = self._fetch_jobs_root() / job_id
@@ -1597,18 +1633,18 @@ class Handler(BaseHTTPRequestHandler):
                     run_id=run_id, started_at=utc_now(), trigger=trigger, status="RUNNING",
                     source_adapter="wecom_win_live",
                     summary_json=json.dumps({
-                        "execution_kind": "fetch", "job_id": job_id, "max_cards": max_cards,
+                        "execution_kind": "fetch", "job_id": job_id, "max_cards": max_cards, "scope": scope,
                         "outcome": "running", "result_note": "", "new_collected": 0,
                     }, ensure_ascii=False),
                 ))
                 s.add(SystemEvent(
                     event_id="ev_" + uuid.uuid4().hex[:16], run_id=run_id, level="INFO",
-                    event_type="FETCH_CLICK", message=f"{trigger_label}（任务编号 {job_id}，单次新采上限 {max_cards} 张）",
+                    event_type="FETCH_CLICK", message=f"{trigger_label}（任务编号 {job_id}，抓取范围 {scope}，单次上限 {max_cards} 张）",
                     created_at=utc_now(),
                 ))
                 s.commit()
             (job_dir / "status.json").write_text(json.dumps({
-                "job_id": job_id, "running": True, "done": False, "ok": False,
+                "job_id": job_id, "running": True, "done": False, "ok": False, "scope": scope,
                 "stage": "LAUNCH", "message": "正在后台启动只读采集（请勿操作企业微信窗口）…",
                 "processed": 0, "total": max_cards, "count": 0, "run_id": run_id, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
@@ -1620,7 +1656,7 @@ class Handler(BaseHTTPRequestHandler):
                     [
                         sys.executable, "-X", "utf8", "-m", "adapters.wecom_win.live_collector",
                         "--job-dir", str(job_dir), "--job-id", job_id, "--max-cards", str(max_cards),
-                        "--run-id", run_id, "--trigger", trigger,
+                        "--run-id", run_id, "--trigger", trigger, "--scope", scope,
                     ],
                     cwd=str(PROJECT_ROOT),
                     env=env,
@@ -1656,9 +1692,14 @@ class Handler(BaseHTTPRequestHandler):
                 _close_fetch_terminal_windows(job_dir.name)
                 self._send_json({"job_id": job_dir.name, "running": False, "done": True, "ok": False, "message": "采集脚本未启动成功，请检查「终端」是否被允许打开"})
             return
-        try:
-            st = json.loads(status_file.read_text(encoding="utf-8"))
-        except Exception:
+        st = None
+        for _ in range(4):
+            try:
+                st = json.loads(status_file.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                time.sleep(0.05)
+        if st is None:
             self._send_json({"job_id": job_dir.name, "running": True, "done": False, "ok": False, "message": "正在读取进度…"})
             return
 

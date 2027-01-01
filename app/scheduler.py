@@ -21,7 +21,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "times": ["09:00"],       # 每天/每周执行的 HH:MM 列表
     "interval_minutes": 60,   # interval 模式间隔分钟数（最小 10 分钟，防止频繁打扰企微）
     "weekdays": [0, 1, 2, 3, 4],  # weekly 模式：0=周一 ... 6=周日
-    "max_cards": 10,          # 单次最多新采集审批数（1~20）
+    "max_cards": 10,          # 单次最多抓取审批数（1~50）
+    "scope": "pending_only",  # 抓取范围：pending_only 仅新待审 | history_done 历史已处理 | all_status 不限状态
     "retry_minutes": 2,       # 遇到正在执行其他抓取时顺延重试分钟数
 }
 
@@ -72,9 +73,13 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["weekdays"] = weekdays
 
     mc = int(cfg.get("max_cards", 10) or 10)
-    if mc < 1 or mc > 20:
-        raise ValueError("单次最多抓取新单数需在 1 ~ 20 张之间")
+    if mc < 1 or mc > 50:
+        raise ValueError("单次最多抓取单据数需在 1 ~ 50 张之间")
     cfg["max_cards"] = mc
+    sc = str(cfg.get("scope") or "pending_only")
+    if sc not in ("pending_only", "history_done", "all_status"):
+        sc = "pending_only"
+    cfg["scope"] = sc
     cfg["retry_minutes"] = max(1, min(int(cfg.get("retry_minutes", 2) or 2), 30))
 
     history = cfg.get("history") or []
@@ -179,7 +184,7 @@ class AutoFetchScheduler:
     def __init__(
         self,
         store: ScheduleStore,
-        trigger_fetch: Callable[[int, str], dict[str, Any]],
+        trigger_fetch: Callable[..., dict[str, Any]],
         check_busy: Callable[[], str],
         check_wecom_ready: Callable[[], tuple[bool, str]],
         on_fetch_done: Callable[[str], None] | None = None,
@@ -328,7 +333,12 @@ class AutoFetchScheduler:
             return {"started": False, "deferred": True, "message": busy_reason}
 
         try:
-            res = self.trigger_fetch(int(cfg.get("max_cards", 10)), "scheduled_fetch" if source == "auto" else "scheduled_manual")
+            trig_val = "scheduled_fetch" if source == "auto" else "scheduled_manual"
+            try:
+                res = self.trigger_fetch(int(cfg.get("max_cards", 10)), trig_val, scope=str(cfg.get("scope") or "pending_only"))
+            except TypeError:
+                # 兼容测试桩只接收 (max_cards, trigger) 两个位置参数的回调
+                res = self.trigger_fetch(int(cfg.get("max_cards", 10)), trig_val)
             job_id = str(res.get("job_id") or "")
             if job_id:
                 self._last_managed_jobs.add(job_id)
