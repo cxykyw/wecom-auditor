@@ -173,6 +173,7 @@ SUMMARY_PROMPT = (
     "其他规则：多页发票（如台账里连续出现 7 条相同发票号、文件名或票面含「共7页 第1页~第7页」，金额均为同一总数 1825.70）属于【同一张多页发票的各页】，只计一次价税合计，绝对不属于重复附票/重复报销，禁止在 issues 里把它报为重复附票问题！只有「不同来源文件、发票号相同且不属于同一份多页发票分页」才是重复附票。\n"
     "【票号识读容错】视觉读 20 位全电发票号偶尔漏读 1 位变成 19 位（例如 2692700000289821582 vs 26927000000289821582）。若两张票据金额完全相同、且票号前 6 位或后 7 位一致、或文件名中明确含有 20 位数字（如 26927000000289821582.pdf），应视为同一张票合并，优先采用完整的 20 位号码，不要为了同一张票号 19/20 位差异在 issues 里报发票号不一致。\n"
     "【重要防重复】如果「费用清单与附件原始文本」里出现的 PDF 文字层（如某张 .pdf 的文字）与「全部票据图片AI逐张识读台账」里的同一份 PDF（同名或同发票号）是同一票据，它们只是同一票据的两种表现形式，绝对禁止相加！发票金额一律以视觉识读台账中的票面价税合计为准，发票号相同的票据全局只计一次。\n"
+    "【多页物流收款凭证】若同一 PDF 有超过 8 页的货拉拉/物流收款凭证（视觉只看前 8 页属正常截断），请结合输入中的「多页物流收款凭证/行程单全页订单号逐笔去重清单」与行程单总计核对：该清单已从 PDF 全文逐页提取并按订单编号去重，金额请按该清单金额逐项相加（不要只把前 8 页视觉读图金额相加当作全部收款凭证）。注意收款凭证与对应行程单/明细表是同一批订单的不同凭证形式，确认归属后只选一种主口径与申请比对，不要重复相加。\n"
     "【流水字段兜底】当识读台账中某条 payment_flow 流水 transactions 数组为空但 invoice_total 有金额时，必须把 invoice_total 当作这笔流水的金额计入（防止流水漏统）。\n"
     "【多工作表 Excel 特别规则】报销附件 xlsx 可能包含多个工作表（sheet）。必须按工作表分别核对，不能把不同工作表里的金额或内嵌流水直接加在一起！\n"
     "  若某一工作表的合计与申请金额一致，而另一个工作表包含大量历史费用/其他单据记录、金额与申请明显不符，应推断后者可能是历史记录/模板残留/脏数据，不使用它的金额或流水参与本次合计；"
@@ -663,6 +664,8 @@ class PureAIParser:
             images = []
             pdf_items = []
             text_docs = []
+            logistics_order_summary: list[dict[str, Any]] = []
+            from audit.payment_voucher import extract_logistics_vouchers_from_text
             for n in nodes:
                 rel = n.relative_path or ""
                 doc = doc_by_node.get(n.id)
@@ -689,8 +692,19 @@ class PureAIParser:
                         "full_text": (doc.full_text or "") if doc else "",
                     })
                     if doc and doc.full_text and len(doc.full_text.strip()) >= 30:
-                        # 文字层同时放进 text_docs（万一页图超档未看全或识读失败可兜底核对）
-                        text_docs.append({"name": short_name, "text": doc.full_text[:2500]})
+                        # 文字层放入 text_docs（货拉拉等多页收款凭证/行程单给全文前 8000 字，防止截断漏掉后半部分订单）
+                        cap = 8000 if ("收款凭证" in short_name or "行程单" in short_name or "用车记录" in doc.full_text) else 3500
+                        text_docs.append({"name": short_name, "text": doc.full_text[:cap]})
+                        # 跨页订单逐笔结构化索引：从完整 PDF 文本提取所有订单号与金额，防止纯视觉只读前 8 页漏掉后面页
+                        ex_r = extract_logistics_vouchers_from_text(doc.full_text, short_name, n.id)
+                        if ex_r["receipts_by_order"] or ex_r["trip_totals"]:
+                            logistics_order_summary.append({
+                                "文档名": short_name,
+                                "按订单编号去重笔数": len(ex_r["receipts_by_order"]),
+                                "订单号尾8位_金额明细": [f"...{k[-8:]}:{v['amount']}" for k, v in ex_r["receipts_by_order"].items()],
+                                "行程单标注总计": [t["amount"] for t in ex_r["trip_totals"]],
+                                "说明": "以上为该 PDF 全文逐页提取的全部订单去重明细（不受只渲染前8页看图限制，同一订单号全局只计一次）",
+                            })
                 elif n.format in ("xlsx", "docx", "txt", "csv") and not is_arch(rel) and doc and doc.full_text:
                     # 文本类附件直接给 AI 原始文本（不经过本地字段候选提取），限制单文档长度避免超长。
                     short_name = rel.split("/")[-1].split("\\")[-1]
@@ -730,6 +744,7 @@ class PureAIParser:
             sheet_warning = find_clean_sheet_match(sheet_reports, form_amt_dec) if form_amt_dec is not None else None
             return {
                 "form": form_info, "flow": flow_info, "images": images, "text_docs": text_docs,
+                "logistics_orders": logistics_order_summary,
                 "form_amount": str(ap.amount or ""),
                 "workbook_sheets": sheet_reports,
                 "sheet_warning": sheet_warning,
@@ -884,6 +899,7 @@ class PureAIParser:
             "原始表单信息": pack["form"],
             "审批流程": pack["flow"],
             "费用清单与附件原始文本（申请人自报明细；PDF电子发票的文字层同时也在视觉台账中，严禁重复相加）": pack["text_docs"],
+            "多页物流收款凭证/行程单全页订单号逐笔去重清单（从PDF全文提取，页数超档时以此为准，切勿因只看了前8页图判金额不足）": pack.get("logistics_orders") or [],
             "Excel工作簿按工作表分别统计（多工作表必须逐表判断，注意可能有历史残留脏数据）": pack.get("workbook_sheets") or [],
             "所有转账流水逐笔明细汇总表（共%d笔，请据此按交易单号去重后求和）" % len(flow_items_flat): flow_items_flat,
             "全部票据与PDF逐张/逐份AI视觉识读台账（以此为准去重）": compact_ledger,

@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -12,6 +13,7 @@ from sqlalchemy import select
 from audit.invoice_registry import find_duplicate_invoice_numbers, sync_invoice_registry_for_approval
 from audit.normalize import fmt_money, parse_money
 from audit.sheet_analysis import collect_approval_sheet_reports, find_clean_sheet_match
+from audit.payment_voucher import aggregate_logistics_vouchers, extract_excel_sheet_totals
 from persistence.db import Approval, Attachment, AuditResult, ExtractedDocument, ExtractedField, FileNode
 
 
@@ -140,6 +142,87 @@ def _sheet_total_items(ctx: AuditContext, exclude_file_node_id: str = "") -> lis
     return items
 
 
+def _excel_candidates_for_approval(ctx: AuditContext) -> list[tuple[str, Decimal, str, str]]:
+    """收集本单所有非归档 xlsx 工作簿的合计候选：(文件名, 金额, 来源工作表, 口径说明)。按口径优先级排序。"""
+    out: list[tuple[str, Decimal, str, str]] = []
+    seen_nodes: set[str] = set()
+    for n in ctx.nodes:
+        rel = n.relative_path or ""
+        if n.format != "xlsx" or AuditContext.is_archive_label(rel) or " -> " in rel:
+            continue
+        if n.id in seen_nodes or not n.storage_path or not Path(n.storage_path).is_file():
+            continue
+        seen_nodes.add(n.id)
+        fname = (rel.split("!/")[-1].replace("\\", "/").split("/")[-1] if rel else "") or Path(n.storage_path).name
+        info = extract_excel_sheet_totals(n.storage_path)
+        prio_map = {"主表小计+附加项合计": 0, "工作表主口径合计": 1, "工作表合计行": 2, "金额列求和": 3}
+        for sname, val_s, kind in info.get("all_candidates") or []:
+            d = parse_money(val_s)
+            if d is not None and d > 0:
+                out.append((fname, d, f"{fname}·工作表「{sname}」", f"{kind}|{prio_map.get(kind, 9)}"))
+    return out
+
+
+def _best_excel_match_for_form(ctx: AuditContext, form_amt: Decimal, tol: Decimal) -> tuple[Decimal | None, str, list[tuple[str, Decimal, str]], bool]:
+    """挑选与申请金额最吻合的 Excel 合计口径。
+    返回 (选中金额, 说明文本, 全部候选列表, 是否精确匹配申请额)。
+    优先匹配等于申请金额的主口径/主表合计（而非底部独立副表的小合计）。"""
+    cands = _excel_candidates_for_approval(ctx)
+    if not cands:
+        return None, "", [], False
+    # 候选去重展示
+    uniq_desc: dict[str, str] = {}
+    for fname, val, desc, meta in cands:
+        uniq_desc.setdefault(fmt_money(val), f"{desc}（{meta.split('|')[0]}）")
+
+    def _prio(meta: str) -> int:
+        return int(meta.split("|")[-1])
+
+    # 1) 与申请金额一致的候选：按口径优先级（主表合计优先于副表小合计）
+    matches = [(f, v, desc, m) for (f, v, desc, m) in cands if abs(v - form_amt) <= tol]
+    if matches:
+        matches.sort(key=lambda x: _prio(x[3]))
+        best = matches[0]
+        other_vals = [k for k in uniq_desc.keys() if abs(Decimal(k) - form_amt) > tol]
+        note = f"与申请一致的工作表/主口径合计 {best[2]}"
+        if other_vals:
+            note += f"；另检测到其它独立表/小计口径 ¥{'、¥'.join(other_vals[:4])} 未计入本次"
+        return best[1], note, [(desc, v, "") for (f, v, desc, m) in cands], True
+
+    # 2) 不匹配申请额：取主口径（非副表小计）里的最大值作为主合计展示
+    main_cands = [c for c in cands if _prio(c[3]) <= 1] or cands
+    main_cands.sort(key=lambda x: (-x[1], _prio(x[3])))
+    best = main_cands[0]
+    other_vals = [k for k in uniq_desc.keys() if abs(Decimal(k) - best[1]) > Decimal("0.01")]
+    note = best[2]
+    if other_vals:
+        note += f"（另有其它小表/副表口径 ¥{'、¥'.join(other_vals[:3])}）"
+    return best[1], note, [(desc, v, "") for (f, v, desc, m) in cands], False
+
+
+def _collect_logistics_for_ctx(ctx: AuditContext) -> dict[str, Any]:
+    """汇总本单非归档 PDF/文档中的物流收款凭证（按订单号去重）。带缓存避免同单多条规则重复解析。"""
+    cached = getattr(ctx, "_logistics_agg_cache", None)
+    if cached is not None:
+        return cached
+    docs_texts: list[tuple[str, str, str]] = []
+    for d in ctx.docs:
+        if d.id in ctx.archive_doc_ids:
+            continue
+        n = ctx.node_map.get(d.file_node_id)
+        rel = n.relative_path if n else ""
+        fname = (rel.split("!/")[-1].replace("\\", "/").split("/")[-1] if rel else "") or ""
+        if n and n.format not in ("pdf", "txt", "csv", "docx"):
+            continue
+        # 过滤审批导出表单类附件（非物流收款凭证）
+        if "出差" in fname and "审批编号" in (d.full_text or "")[:60] and "收款凭证" not in (d.full_text or ""):
+            continue
+        docs_texts.append((d.id, fname, d.full_text or ""))
+    agg = aggregate_logistics_vouchers(docs_texts, exclude_doc_ids=ctx.archive_doc_ids)
+    ctx._logistics_agg_cache = agg
+    return agg
+
+
 class AttachmentRequiredRule:
     rule_id = "ATTACHMENT_REQUIRED"
 
@@ -239,8 +322,37 @@ class AmountMatchRule:
                     missing_amt_docs.add(f.document_id)
             missing_amt_count = len(missing_amt_docs)
 
+            # 物流收款凭证（按订单编号去重）也是有效的运费支付凭证，在无发票或发票不全时作为核对依据
+            logistics_agg = _collect_logistics_for_ctx(ctx)
+            # 费用清单/明细 Excel 主口径合计（支持住宿+交通分段合计、主表小计+附加项合计）
+            excel_val, excel_note, _, excel_exact = _best_excel_match_for_form(ctx, form_amt, tol)
             detail_totals = ctx.by_name.get("detail_sheet_total", [])
-            sheet_total_val = parse_money(detail_totals[0].normalized_value) if detail_totals else None
+            sheet_total_val = excel_val if excel_val is not None else (parse_money(detail_totals[0].normalized_value) if detail_totals else None)
+            if sheet_total_val is not None and sheet_total_val > form_amt * Decimal("20"):
+                # 排除整本历史汇总大表（金额远大于申请额几十倍）误当本单清单合计
+                sheet_total_val = None
+
+            if not by_doc_no and logistics_agg["order_count"] + logistics_agg["no_order_count"] > 0:
+                l_total = parse_money(logistics_agg["dedup_total"]) or Decimal("0")
+                l_diff = (form_amt - l_total).quantize(Decimal("0.01"))
+                l_comp = {
+                    "form_amount": fmt_money(form_amt),
+                    "receipt_sum": fmt_money(l_total),
+                    "diff": fmt_money(l_diff),
+                    "tolerance": str(tol),
+                    "basis_type": "logistics_receipt",
+                    "warning": True,
+                    "receipt_items": logistics_agg["items_preview"][:40],
+                }
+                if abs(l_diff) <= tol:
+                    msg = f"货拉拉/物流收款凭证按订单号去重 {logistics_agg['order_count']} 笔合计 ¥{fmt_money(l_total)} 与申请一致（非正式发票，请确认税务合规口径）"
+                    return [Finding(self.rule_id, ver, "amount", "PASS", "MEDIUM", msg, l_comp)]
+                if l_diff > tol:
+                    # 部分订单重复凭证已去重，但总额不足
+                    if sheet_total_val is not None and abs(sheet_total_val - form_amt) <= tol:
+                        return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"清单合计 ¥{fmt_money(sheet_total_val)} 与申请一致，但去重收款凭证合计 ¥{fmt_money(l_total)} 尚差 ¥{fmt_money(l_diff)}", l_comp)]
+                    return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 高于去重物流凭证合计 ¥{fmt_money(l_total)}，差额 ¥{fmt_money(l_diff)}（已按订单号去重）", l_comp)]
+                return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"去重物流收款凭证合计 ¥{fmt_money(l_total)} 高于申请金额 ¥{fmt_money(form_amt)}，请确认是否部分申请", l_comp)]
 
             if not by_doc_no:
                 msg = f"未从附件中识别到价税合计金额，申请金额 ¥{fmt_money(form_amt)} 暂无法与票据比对"
@@ -298,6 +410,30 @@ class AmountMatchRule:
             if abs(diff) <= tol:
                 return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与去重后票据合计 ¥{fmt_money(supported)} 一致", comp, ev)]
             if diff > 0:
+                # 区分「清单总额与申请相符、但部分发票/火车票原件未上传」与「申请金额虚高」：
+                # 若 Excel 清单主口径与申请金额一致，说明不是填错申请金额，而是票据原件覆盖不全 -> 判 REVIEW 待确认并写明缺口性质
+                if sheet_total_val is not None and abs(sheet_total_val - form_amt) <= tol and supported < form_amt:
+                    comp["basis_type"] = "partial_invoice_with_list"
+                    comp["list_total"] = fmt_money(sheet_total_val)
+                    return [Finding(
+                        self.rule_id, ver, "amount", "REVIEW", "MEDIUM",
+                        f"报销清单合计 ¥{fmt_money(sheet_total_val)} 与申请金额一致，但已识别发票价税合计 ¥{fmt_money(supported)}，尚缺 ¥{fmt_money(diff)} 票据原件（部分高铁票/发票未附或需补传）",
+                        comp, ev,
+                    )]
+                # 若物流凭证合计与申请一致但发票口径不足，同样按收款凭证去重核对提示
+                l_total = parse_money(logistics_agg["dedup_total"])
+                if l_total is not None and logistics_agg["order_count"] > 0 and abs(l_total - form_amt) <= tol:
+                    l_comp = dict(comp)
+                    l_comp["basis_type"] = "logistics_receipt"
+                    l_comp["receipt_sum"] = fmt_money(l_total)
+                    l_comp["diff"] = fmt_money(form_amt - l_total)
+                    l_comp["warning"] = True
+                    l_comp["receipt_items"] = logistics_agg["items_preview"][:40] + receipt_items[:20]
+                    return [Finding(
+                        self.rule_id, ver, "amount", "PASS", "MEDIUM",
+                        f"发票外物流收款凭证按订单号去重 {logistics_agg['order_count']} 笔合计 ¥{fmt_money(l_total)} 与申请一致（非正式发票，建议确认税务凭证合规性）",
+                        l_comp, ev,
+                    )]
                 if missing_amt_count > 0:
                     ev_m = ctx.evidence_from_fields(ctx.biz_fields_of_name(ctx, "invoice_no"))
                     return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"已识别票据合计 ¥{fmt_money(supported)}，另有 {missing_amt_count} 份票据未识别到价税合计，暂不判定金额差额（差额 ¥{fmt_money(diff)} 待补识后核对）", comp, ev + ev_m[:3])]
@@ -335,7 +471,74 @@ class AmountMatchRule:
                 return [Finding(self.rule_id, ver, "amount", "PASS", "MEDIUM", msg, comp)]
             quotes = ctx.by_name.get("quote_total", [])
             if not quotes:
-                # 先查费用清单 Excel 的金额合计（如「金额」列合计 187.5），再退回附件付款单上的「付款金额」
+                # 1) 优先核对货拉拉/物流收款凭证（按订单编号去重，多页 PDF 全量计入）
+                logistics_agg = _collect_logistics_for_ctx(ctx)
+                if logistics_agg["order_count"] + logistics_agg["no_order_count"] > 0:
+                    l_total = parse_money(logistics_agg["dedup_total"]) or Decimal("0")
+                    l_diff = (form_amt - l_total).quantize(Decimal("0.01"))
+                    l_comp = {
+                        "form_amount": fmt_money(form_amt),
+                        "receipt_sum": fmt_money(l_total),
+                        "diff": fmt_money(l_diff),
+                        "tolerance": str(tol),
+                        "basis_type": "logistics_receipt",
+                        "receipt_items": logistics_agg["items_preview"][:40],
+                    }
+                    if abs(l_diff) <= tol:
+                        l_comp["warning"] = True
+                        return [Finding(
+                            self.rule_id, ver, "amount", "PASS", "MEDIUM",
+                            f"物流收款凭证按订单号去重 {logistics_agg['order_count']} 笔合计 ¥{fmt_money(l_total)} 与申请一致（非正式发票，建议留存付款记录并确认税务合规口径）",
+                            l_comp,
+                        )]
+                    trip_vals = sorted({parse_money(t["amount"]) for t in logistics_agg["trip_totals"] if parse_money(t["amount"]) is not None}, reverse=True)
+                    # 单张行程单匹配，或多张不同编号行程单汇总与申请一致（排除高德行程单非发票混入：只汇总含「用车记录」的货拉拉行程单）
+                    hll_trip_sum = sum((parse_money(t["amount"]) or Decimal("0") for t in logistics_agg["trip_totals"] if t.get("count") is not None), Decimal("0.00"))
+                    trip_match = next((v for v in trip_vals if abs(v - form_amt) <= tol), None)
+                    if trip_match is None and hll_trip_sum > 0 and abs(hll_trip_sum - form_amt) <= tol:
+                        trip_match = hll_trip_sum
+                    if trip_match is not None:
+                        l_comp["receipt_sum"] = fmt_money(trip_match)
+                        l_comp["diff"] = fmt_money(form_amt - trip_match)
+                        l_comp["warning"] = True
+                        return [Finding(
+                            self.rule_id, ver, "amount", "PASS", "MEDIUM",
+                            f"货拉拉行程单批次合计 ¥{fmt_money(trip_match)} 与申请金额一致（对应收款凭证部分合计 ¥{fmt_money(l_total)}；非正式发票请确认税务合规口径）",
+                            l_comp,
+                        )]
+                    ex_val_l, ex_note_l, _, ex_ok_l = _best_excel_match_for_form(ctx, form_amt, tol)
+                    if ex_ok_l and ex_val_l is not None:
+                        return [Finding(
+                            self.rule_id, ver, "amount", "REVIEW", "MEDIUM",
+                            f"费用清单合计 ¥{fmt_money(ex_val_l)} 与申请一致，但收款凭证按订单号去重合计 ¥{fmt_money(l_total)} 不一致（差额 ¥{fmt_money(abs(l_diff))}）",
+                            {**l_comp, "list_total": fmt_money(ex_val_l), "receipt_sum": fmt_money(l_total)},
+                        )]
+                    return [Finding(
+                        self.rule_id, ver, "amount", "MISMATCH", "HIGH",
+                        f"申请金额 ¥{fmt_money(form_amt)} 与去重物流收款凭证合计 ¥{fmt_money(l_total)} 不一致，差额 ¥{fmt_money(abs(l_diff))}",
+                        l_comp,
+                    )]
+
+                # 2) 查费用清单 Excel 主口径合计（支持分段 SUM/SUBTOTAL 与主表小计+附加项，自动剔除底部独立小表干扰）
+                ex_val, ex_note, _, ex_ok = _best_excel_match_for_form(ctx, form_amt, tol)
+                if ex_val is not None and ex_val > 0 and ex_val <= form_amt * Decimal("20"):
+                    diff = (form_amt - ex_val).quantize(Decimal("0.01"))
+                    comp_items = [{"name": ex_note[:90], "amount": fmt_money(ex_val), "invoice_no": "", "basis_label": "费用清单主口径合计"}]
+                    comp = {
+                        "form_amount": fmt_money(form_amt),
+                        "list_total": fmt_money(ex_val),
+                        "diff": fmt_money(diff),
+                        "tolerance": str(tol),
+                        "receipt_items": comp_items,
+                        "basis_note": ex_note,
+                    }
+                    if abs(diff) <= tol:
+                        return [Finding(self.rule_id, ver, "amount", "PASS", "INFO", f"申请金额 ¥{fmt_money(form_amt)} 与费用清单合计 ¥{fmt_money(ex_val)} 一致（{ex_note}）", comp)]
+                    if diff > tol:
+                        return [Finding(self.rule_id, ver, "amount", "MISMATCH", "HIGH", f"申请金额 ¥{fmt_money(form_amt)} 高于费用清单合计 ¥{fmt_money(ex_val)}，差额 ¥{fmt_money(diff)}（{ex_note}）", comp)]
+                    return [Finding(self.rule_id, ver, "amount", "REVIEW", "MEDIUM", f"申请金额 ¥{fmt_money(form_amt)} 低于费用清单合计 ¥{fmt_money(ex_val)}，差额 ¥{fmt_money(abs(diff))}，请确认是否为部分申请", comp)]
+
+                # 兼容回退：原有 table_sum 候选
                 sheet_items = _sheet_total_items(ctx)
                 if sheet_items:
                     if len(sheet_items) == 1:

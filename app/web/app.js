@@ -1207,7 +1207,7 @@ function renderAmountAuditBlock(d) {
   const comp = r.comparison || {};
   const formAmt = parseNum(comp.form_amount ?? comp.budget_amount ?? comp.approval_amount ?? d.approval.amount);
   const otherAmt = parseNum(comp.receipt_sum ?? comp.quote_amount ?? comp.payment_amount ?? comp.list_total);
-  const otherLabel = comp.receipt_sum !== undefined ? '票据价税合计' : (comp.quote_amount !== undefined ? '报价金额' : (comp.payment_amount !== undefined ? '附件付款金额' : (comp.list_total !== undefined ? '费用清单合计' : '票据合计')));
+  const otherLabel = (comp.basis_type === 'logistics_receipt' && comp.receipt_sum !== undefined) ? '物流凭证去重合计' : (comp.receipt_sum !== undefined ? (comp.basis_type === 'partial_invoice_with_list' ? '已附发票合计' : '票据价税合计') : (comp.quote_amount !== undefined ? '报价金额' : (comp.payment_amount !== undefined ? '附件付款金额' : (comp.list_total !== undefined ? '费用清单合计' : '票据合计'))));
   const formLabel = comp.budget_amount !== undefined ? '采购预算' : '申请金额';
   const sheetWarn = comp.sheet_warning && comp.sheet_warning.message ? comp.sheet_warning : null;
   const sheetWarnHtml = sheetWarnBriefHtml(sheetWarn);

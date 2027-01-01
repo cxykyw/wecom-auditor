@@ -2410,19 +2410,35 @@ def _enqueue_live_prewarm(entry: dict, job_dir: Path):
     _PREWARM_Q.put({"files": files})
 
 
-def _click_screen_abs_in_main(main_hwnd: int, rel_x: int, rel_y: int):
-    """点击主窗口内相对坐标（相对窗口左上角）：先激活前台，再物理点击屏幕绝对坐标，对 WebView2/CEF 都生效。"""
+def _click_in_main_bg_or_fg(main_hwnd: int, rel_x: int, rel_y: int) -> str:
+    """点击主窗口内相对坐标（相对窗口左上角）。
+
+    优先使用后台 PostMessage 鼠标消息发送到主窗口的 Chrome_RenderWidgetHostHWND：
+    - 不激活窗口到前台、不移动鼠标光标，因此即使用户正在全屏游戏或其他窗口操作中也能准确点击（不被遮挡拦截）；
+    - 返回 "bg" 表示后台点击已发送；若后台未找到渲染句柄则回退前台物理点击并返回 "fg"。
+    """
     import win32gui as _wg
 
     ml, mt, _, _ = _wg.GetWindowRect(main_hwnd)
     sx, sy = ml + int(rel_x), mt + int(rel_y)
+    rhs = []
     try:
-        _wg.ShowWindow(main_hwnd, 9)
+        _wg.EnumChildWindows(main_hwnd, lambda c, a: (a.append(c) if _wg.GetClassName(c) == "Chrome_RenderWidgetHostHWND" else None) or True, rhs)
+        # 挑尺寸最大的可见渲染句柄（审批页主渲染区）
+        rhs = [h for h in rhs if _wg.GetWindowRect(h)[2] - _wg.GetWindowRect(h)[0] >= 300]
+        rhs.sort(key=lambda h: (_wg.GetWindowRect(h)[2] - _wg.GetWindowRect(h)[0]) * (_wg.GetWindowRect(h)[3] - _wg.GetWindowRect(h)[1]), reverse=True)
+    except Exception:
+        rhs = []
+    if rhs:
+        _post_click_screen_on_render(rhs[0], sx, sy)
+        return "bg"
+    try:
         _wg.SetForegroundWindow(main_hwnd)
-        time.sleep(0.25)
+        time.sleep(0.2)
     except Exception:
         pass
     _physical_click_screen(sx, sy)
+    return "fg"
 
 
 def _is_processed_menu_selected(main_hwnd: int, ocr, tess_dir: str) -> tuple[bool, str]:
@@ -2551,8 +2567,8 @@ def _switch_to_processed_menu(main_hwnd: int, ocr, tess_dir: str, guard, heartbe
                     continue
 
         heartbeat(f"点击切换到「已处理」菜单（第 {attempt + 1} 次尝试）…")
-        _click_screen_abs_in_main(main_hwnd, click_pos[0], click_pos[1])
-        time.sleep(2.2)
+        _click_in_main_bg_or_fg(main_hwnd, click_pos[0], click_pos[1])
+        time.sleep(2.0)
 
     ok_sel, diag = _is_processed_menu_selected(main_hwnd, ocr, tess_dir)
     if ok_sel:
@@ -3045,7 +3061,10 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
             r0f = win32gui.GetWindowRect(pending_list_rh)
             _post_click_screen_on_render(pending_list_rh, first_tx if first_tx > r0f[0] else r0f[0] + first_tx, first_ty if first_ty > r0f[1] else r0f[1] + first_ty)
         else:
-            _smart_click_screen(first_tx, first_ty, None, main_hwnd)
+            if list_phase == "history":
+                _click_in_main_bg_or_fg(main_hwnd, first_tx - win32gui.GetWindowRect(main_hwnd)[0], first_ty - win32gui.GetWindowRect(main_hwnd)[1])
+            else:
+                _smart_click_screen(first_tx, first_ty, None, main_hwnd)
         detail_hwnd = None
         for _ in range(24):
             time.sleep(0.5)
@@ -3259,12 +3278,8 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                 nonlocal detail_hwnd, rh, history_anchor_fp
                 for scroll_round in range(20):
                     guard()
-                    try:
-                        _user32().ShowWindow(main_hwnd, 9)
-                        _user32().SetForegroundWindow(main_hwnd)
-                    except Exception:
-                        pass
-                    time.sleep(0.8)
+                    # 后台消息点击不需要把主窗口强行切到前台（用户可在其它窗口正常工作）
+                    time.sleep(0.5)
                     vis = _get_history_list_rows_with_text()
                     if not vis:
                         return False
@@ -3289,7 +3304,8 @@ def run_collect(job_dir: Path, job_id: str, max_cards: int = 10, interval_sec: f
                         cy_r, cx_r, fp_r = next_candidate
                         history_seen_fps.add(fp_r)
                         heartbeat(f"按顺序点开列表第 {len(catalog) + 1} 张单据…")
-                        _smart_click_screen(cx_r, cy_r, None, main_hwnd)
+                        # 后台消息点击主窗口列表行（不抢前台，不受前面窗口遮挡影响）
+                        _click_in_main_bg_or_fg(main_hwnd, cx_r - win32gui.GetWindowRect(main_hwnd)[0], cy_r - win32gui.GetWindowRect(main_hwnd)[1])
                         for _ in range(14):
                             time.sleep(0.45)
                             cefs = _find_windows_by_class("ApprovalCefBrowserWindow")
