@@ -118,6 +118,7 @@ async function init() {
   if (wantApproval) { state.selectedApprovalId = wantApproval; await loadDetail(wantApproval); renderApprovalList((await api('/api/approvals?pending_only=1')).approvals || []); }
   if (new URLSearchParams(location.search).get('schedule') === '1') openScheduleModal();
   if (new URLSearchParams(location.search).get('notify') === '1') openNotifyModal();
+  if (new URLSearchParams(location.search).get('settings') === '1') openSettingsModal();
   setInterval(pollTick, 1100);
   setInterval(pollSchedulePill, 60000);
   pollSchedulePill();
@@ -406,22 +407,44 @@ async function loadApprovals() {
   renderApprovalList(data.approvals || []);
 }
 
-// ---------------- 抓取范围与数量设置弹窗 ----------------
-async function openFetchConfigModal() {
+// ---------------- 配置中心（右上角配置图标入口：抓取设置 / 定时抓取 / 消息推送与接口） ----------------
+async function loadFetchConfigForm() {
   try {
     const v = await api('/api/fetch-config');
     const cfg = v.config || {};
     document.getElementById('fcScopeSelect').value = cfg.scope || 'pending_only';
     document.getElementById('fcMaxCardsInput').value = cfg.max_cards || 10;
-    document.getElementById('fetchConfigModal').style.display = 'flex';
   } catch (e) {
     toast('读取抓取设置失败：' + e.message, 4000);
   }
 }
 
-function closeFetchConfigModal() {
-  document.getElementById('fetchConfigModal').style.display = 'none';
+async function openSettingsModal(tab) {
+  const m = document.getElementById('settingsModal');
+  if (!m) return;
+  m.style.display = 'flex';
+  const gear = document.getElementById('btnSettingsGear');
+  if (gear) gear.classList.add('active');
+  switchSettingsTab(tab || 'fetch');
+  await loadFetchConfigForm();
+  await refreshScheduleStatus();
 }
+
+function closeSettingsModal() {
+  const m = document.getElementById('settingsModal');
+  if (m) m.style.display = 'none';
+  const gear = document.getElementById('btnSettingsGear');
+  if (gear) gear.classList.remove('active');
+}
+
+function switchSettingsTab(tab) {
+  document.querySelectorAll('.cfg-tab').forEach(b => b.classList.toggle('active', b.dataset.cfgtab === tab));
+  document.querySelectorAll('.cfg-pane').forEach(p => p.classList.toggle('active', p.id === 'cfgPane-' + tab));
+}
+
+// 兼容旧入口调用
+async function openFetchConfigModal() { return openSettingsModal('fetch'); }
+function closeFetchConfigModal() { closeSettingsModal(); }
 
 async function saveFetchConfig() {
   const body = {
@@ -433,7 +456,6 @@ async function saveFetchConfig() {
     const cfg = (r && r.config) || body;
     document.getElementById('fcScopeSelect').value = cfg.scope;
     document.getElementById('fcMaxCardsInput').value = cfg.max_cards;
-    closeFetchConfigModal();
     toast(`抓取设置已保存：${cfg.scope === 'history_done' ? '历史已处理单' : '仅新审批中单'}，上限 ${cfg.max_cards} 张`, 3600);
     return true;
   } catch (e) {
@@ -444,7 +466,7 @@ async function saveFetchConfig() {
 
 async function saveFetchConfigAndStart() {
   const ok = await saveFetchConfig();
-  if (ok) startLiveFetch();
+  if (ok) { closeSettingsModal(); startLiveFetch(); }
 }
 
 function approvalTitle(a) {
@@ -2075,27 +2097,33 @@ let scMode = 'daily';
 let scTimes = ['09:00'];
 let scModalOpen = false;
 
-async function pollSchedulePill() {
+function applyScheduleStatus(v) {
+  const cfg = (v && v.config) || {};
+  const running = !!(v && v.running_job);
+  const badge = document.getElementById('scheduleBadge');
+  const gear = document.getElementById('btnSettingsGear');
+  if (badge) {
+    badge.className = 'settings-gear-badge ' + (running ? 'running' : (cfg.enabled ? 'on' : 'off'));
+    badge.title = running ? '定时抓取执行中' : (cfg.enabled ? '定时抓取已开启' : '定时抓取未开启');
+  }
+  if (gear) {
+    gear.classList.toggle('schedule-on', !!cfg.enabled);
+    gear.title = '配置 · 定时抓取' + (running ? '执行中' : (cfg.enabled ? '已开启' : '未开启')) + (cfg.enabled && v && v.summary ? '（' + v.summary + '）' : '');
+  }
+  const state = document.getElementById('cfgScheduleState');
+  const sub = document.getElementById('cfgScheduleSub');
+  if (state) {
+    state.textContent = running ? '执行中' : (cfg.enabled ? '已开启' : '未开启');
+    state.className = 'cfg-state ' + (running ? 'running' : (cfg.enabled ? 'on' : 'off'));
+  }
+  if (sub) sub.textContent = cfg.enabled ? (v.summary || '已开启，将按计划自动抓取新审批') : '开启后，本地服务会按设定时间自动抓取新审批并完成核验';
+  return { cfg, running };
+}
+
+async function refreshScheduleStatus() {
   try {
     const v = await api('/api/schedule');
-    const pill = document.getElementById('schedulePill');
-    const navBtn = document.getElementById('navScheduleBtn');
-    const cfg = v.config || {};
-    if (pill) {
-      pill.classList.toggle('active', !!cfg.enabled);
-      if (!cfg.enabled) pill.textContent = '定时未开启';
-      else if (v.running_job) pill.textContent = '定时抓取中…';
-      else pill.textContent = '⏱ ' + (v.summary || '已开启');
-    }
-    if (navBtn) {
-      navBtn.classList.toggle('has-dot', !!cfg.enabled);
-      navBtn.textContent = cfg.enabled ? '定时任务 ●' : '定时任务';
-    }
-    // 顺带刷新「消息推送」开启小圆点
-    api('/api/notify').then(nv => {
-      const nb = document.getElementById('navNotifyBtn');
-      if (nb) { nb.classList.toggle('has-dot', !!nv.enabled); nb.textContent = nv.enabled ? '消息推送 ●' : '消息推送'; }
-    }).catch(() => {});
+    applyScheduleStatus(v);
     // 若服务端正在跑定时抓取而本地没在轮询，同步按钮状态
     if (v.running_job && !liveFetchTimer) {
       pollLiveFetch(v.running_job);
@@ -2103,6 +2131,10 @@ async function pollSchedulePill() {
       if (btn) { btn.disabled = true; btn.textContent = '抓取中…'; }
     }
   } catch (e) { /* 服务重启中忽略 */ }
+}
+
+async function pollSchedulePill() {
+  await refreshScheduleStatus();
 }
 
 async function openScheduleModal() {
