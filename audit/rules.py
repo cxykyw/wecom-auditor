@@ -224,11 +224,15 @@ class AmountMatchRule:
                 no_f = next((x for x in doc_fields if x.field_name == "invoice_no"), None)
                 if no_f and no_f.normalized_value:
                     no_with_total.add(no_f.normalized_value)
+            # 注意：一张「共7页」的发票拆成多张分页图片时，只有某几页才印着价税合计，
+            # 其它分页无金额是正常的——只要【同一发票号】在任意一页已识别到 invoice_total，就不属于缺金额票据。
             missing_amt_nos: set[str] = set()
             missing_amt_docs: set[str] = set()
             for f in ctx.biz_fields_of_name(ctx, "invoice_no"):
                 if not f.normalized_value:
                     continue
+                if f.normalized_value in no_with_total:
+                    continue  # 同发票号其它分页已有价税合计
                 doc_fields = ctx.by_doc.get(f.document_id, [])
                 if not any(x.field_name == "invoice_total" for x in doc_fields):
                     missing_amt_nos.add(f.normalized_value)
