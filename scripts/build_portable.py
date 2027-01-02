@@ -43,7 +43,7 @@ POPPLER_REQUIRED_DLLS = [
 
 # 项目源码与脚本目录
 SOURCE_DIRS = ["app", "adapters", "audit", "automation", "ingestion", "orchestration", "core", "persistence", "reporting", "samples", "config", "scripts"]
-SOURCE_FILES = ["requirements/base.txt", "启动项目.bat", "停止服务.bat", "README.md"]
+SOURCE_FILES = ["requirements/base.txt", "requirements/optional-gpu.txt", "启动项目.bat", "停止服务.bat", "README.md"]
 
 
 def _copy_tree_filtered(src: Path, dst: Path, skip_names: set[str]):
@@ -175,7 +175,8 @@ def verify_runtime(target: Path):
     }
     test_code = (
         "import yaml, sqlalchemy, openpyxl, docx, pptx, reportlab, PIL, pypdf, win32gui, uiautomation; "
-        "import app.server, orchestration.runner, reporting, automation; "
+        "import app.server, app.compare, app.notify, app.scheduler, app.fetch_config, app.token_usage, audit.ai_full_parse, audit.payment_voucher, audit.pdf_vision; "
+        "import orchestration.runner, reporting, automation; "
         "import adapters.wecom_win.live_collector; "
         "import cv2, shapely, pyclipper; "
         "from ingestion.ocr import RapidOCRLocal; "
@@ -218,8 +219,14 @@ def verify_runtime(target: Path):
 
 
 def main():
-    if RELEASE_DIR.exists() and (RELEASE_DIR / "审批核验平台").exists():
-        shutil.rmtree(RELEASE_DIR / "审批核验平台")
+    global BUILD_DIR, ZIP_PATH
+    if os.environ.get("PORTABLE_BUILD_DIR"):
+        BUILD_DIR = Path(os.environ["PORTABLE_BUILD_DIR"])
+    if os.environ.get("PORTABLE_ZIP_PATH"):
+        ZIP_PATH = Path(os.environ["PORTABLE_ZIP_PATH"])
+    build_dir.parent.mkdir(parents=True, exist_ok=True)
+    if build_dir.exists():
+        shutil.rmtree(build_dir)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     print("1/5 正在组装内置 Python 运行时与依赖…")
     build_python_runtime(BUILD_DIR / "runtime")
