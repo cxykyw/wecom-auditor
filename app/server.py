@@ -923,7 +923,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send_json({"error": "图片不存在或路径不在数据目录内"}, 404)
             elif path == "/api/report":
-                self._api_report(q.get("run_id", ""), download=True)
+                self._api_report(q.get("run_id", ""), download=True, query=q)
             elif path == "/api/file":
                 target = self._allowed_file(q.get("path", ""))
                 if target:
@@ -1313,6 +1313,8 @@ class Handler(BaseHTTPRequestHandler):
                 if search and not any(search in x for x in (a.external_approval_id.lower(), a.applicant.lower(), a.department.lower())):
                     continue
                 rs = [r for r in results if r.approval_id == a.id]
+                ab = _amount_brief(rs)
+                amount_status = ab.get("amount_status") or "PENDING"
                 mm = sum(1 for r in rs if r.status in {"MISMATCH", "MISSING"} and r.review_decision != "误报/不适用")
                 rv = sum(1 for r in rs if r.status in {"REVIEW", "ERROR"} and r.review_decision != "误报/不适用")
                 sec = sum(1 for r in rs if r.rule_id == "FILE_SECURITY" and r.status in {"REVIEW", "MISMATCH"} and r.review_decision != "误报/不适用")
@@ -1477,17 +1479,67 @@ class Handler(BaseHTTPRequestHandler):
                     return
         self._send_json({"error": "附件不存在"}, 404)
 
-    def _api_report(self, run_id: str, download: bool = True):
-        with CTX.Session() as s:
-            run = s.get(TaskRun, run_id)
-            path = ""
-            if run:
-                summary = json.loads(run.summary_json or "{}")
-                path = summary.get("report_path", "")
-            if not path or not Path(path).exists():
-                info = generate_report(CTX.Session, run_id, CTX.cfg)
-                path = info["report_path"]
-        self._send_file(Path(path), download_name=f"{run_id}_approval_audit.xlsx" if download else None, inline=not download)
+    def _api_report(self, run_id: str, download: bool = True, query: dict | None = None):
+        query = query or {}
+        pending_only = query.get("pending_only", "") == "1"
+        done_only = query.get("done_only", "") == "1"
+        scope_filter = query.get("scope_filter", "")
+        # 工作台跨批次导出模式：只要前端传了 pending_only=1 或 done_only=1，就导出当前列表同口径的全部单据
+        cross_batch = pending_only or done_only or bool(query.get("scope_filter"))
+        if cross_batch:
+            with CTX.Session() as s:
+                if done_only:
+                    all_rows = list(s.scalars(
+                        select(Approval)
+                        .where(Approval.source_app == "wecom_win_live", Approval.status != "审批中")
+                        .order_by(Approval.external_approval_id.desc(), Approval.updated_at.desc())
+                        .limit(600)
+                    ).all())
+                    seen, picked = set(), []
+                    for a in all_rows:
+                        if a.external_approval_id in seen:
+                            continue
+                        seen.add(a.external_approval_id)
+                        picked.append(a)
+                    aps = picked[:200]
+                    scope_label = "工作台「已处理」跨批次汇总"
+                else:
+                    aps = list(s.scalars(
+                        select(Approval)
+                        .where(Approval.source_app == "wecom_win_live", Approval.status == "审批中")
+                        .order_by(Approval.external_approval_id.desc())
+                    ).all())
+                    # 去重同一编号
+                    seen, picked = set(), []
+                    for a in sorted(aps, key=lambda x: x.updated_at or "", reverse=True):
+                        if a.external_approval_id in seen:
+                            continue
+                        seen.add(a.external_approval_id)
+                        picked.append(a)
+                    aps = sorted(picked, key=lambda x: x.external_approval_id)
+                    scope_label = "工作台「待处理」跨批次汇总"
+                pks = [a.id for a in aps]
+                if scope_filter == "exception" and pks:
+                    am_rows = list(s.scalars(select(AuditResult).where(AuditResult.approval_id.in_(pks), AuditResult.rule_id == "AMOUNT_MATCH")).all())
+                    ok_map = {r.approval_id for r in am_rows if r.status == "PASS"}
+                    aps = [a for a in aps if a.id not in ok_map]
+                    scope_label = "工作台「金额异常/待确认」跨批次汇总"
+                approval_ids = [a.id for a in aps]
+            tag = f"pending_{int(time.time())}" if not done_only else f"done_{int(time.time())}"
+            info = generate_report(CTX.Session, tag, CTX.cfg, approval_ids=approval_ids, scope_label=scope_label)
+            path = info["report_path"]
+        else:
+            with CTX.Session() as s:
+                run = s.get(TaskRun, run_id)
+                path = ""
+                if run:
+                    summary = json.loads(run.summary_json or "{}")
+                    path = summary.get("report_path", "")
+                if not path or not Path(path).exists():
+                    info = generate_report(CTX.Session, run_id, CTX.cfg)
+                    path = info["report_path"]
+        fname = f"审批核验报告_{time.strftime('%Y%m%d_%H%M')}.xlsx" if cross_batch else f"{run_id}_approval_audit.xlsx"
+        self._send_file(Path(path), download_name=fname if download else None, inline=not download, force_download=True)
 
     # ---------------- POST handlers ----------------
 

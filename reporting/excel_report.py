@@ -76,17 +76,42 @@ def _style_sheet(ws, status_cols: list[int] | None = None):
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 62)
 
 
-def generate_report(session_factory, run_id: str, cfg: dict) -> dict:
+def generate_report(
+    session_factory,
+    run_id: str,
+    cfg: dict,
+    approval_ids: list[str] | None = None,
+    scope_label: str = "",
+) -> dict:
+    """生成审批核验 Excel 报告。
+
+    - 默认按 run_id 导出该批次单据；
+    - 若传入 approval_ids（非空列表），则导出指定的一组审批单（用于工作台跨批次合并展示导出）；
+    - 若 approval_ids 显式传入空列表 []，表示当前范围确实无单据，导出空表头报表。
+    """
     dirs = ensure_data_dirs(cfg)
     day = time.strftime("%Y-%m-%d")
-    out_dir = dirs["reports"] / day / run_id
+    safe_tag = run_id or f"export_{int(time.time())}"
+    out_dir = dirs["reports"] / day / safe_tag
     out_dir.mkdir(parents=True, exist_ok=True)
     xlsx_path = out_dir / "approval_audit.xlsx"
     summary_path = out_dir / "run_summary.json"
 
     with session_factory() as s:
-        run = s.get(TaskRun, run_id)
-        approvals = list(s.scalars(select(Approval).where(Approval.run_id == run_id).order_by(Approval.external_approval_id)).all())
+        run = s.get(TaskRun, run_id) if run_id else None
+        if approval_ids is not None:
+            approvals = list(s.scalars(select(Approval).where(Approval.id.in_(approval_ids))).all()) if approval_ids else []
+            # 按外部审批编号去重（同一编号多次抓取只保留最新一条）
+            seen_ext = set()
+            uniq = []
+            for a in sorted(approvals, key=lambda x: (x.updated_at or ""), reverse=True):
+                if a.external_approval_id in seen_ext:
+                    continue
+                seen_ext.add(a.external_approval_id)
+                uniq.append(a)
+            approvals = sorted(uniq, key=lambda x: x.external_approval_id)
+        else:
+            approvals = list(s.scalars(select(Approval).where(Approval.run_id == run_id).order_by(Approval.external_approval_id)).all())
         approval_pks = [a.id for a in approvals]
         ext_map = {a.id: a.external_approval_id for a in approvals}
         results = list(s.scalars(select(AuditResult).where(AuditResult.approval_id.in_(approval_pks))).all()) if approval_pks else []
@@ -98,7 +123,8 @@ def generate_report(session_factory, run_id: str, cfg: dict) -> dict:
         reviewed_count = sum(1 for r in results if r.review_decision)
         summary = {
             "run_id": run_id,
-            "status": run.status if run else "",
+            "scope_label": scope_label or (f"批次 {run_id}" if run_id else "工作台当前范围"),
+            "status": run.status if run else ("CROSS_BATCH" if approval_ids is not None else ""),
             "started_at": run.started_at if run else "",
             "ended_at": run.ended_at if run else "",
             "total_approvals": len(approvals),
@@ -117,7 +143,7 @@ def generate_report(session_factory, run_id: str, cfg: dict) -> dict:
         ws.title = "运行总览"
         ws.append(["项目", "内容"])
         for k, label in [
-            ("run_id", "批次编号"), ("status", "批次状态"), ("started_at", "开始时间"), ("ended_at", "结束时间"),
+            ("scope_label", "导出范围"), ("run_id", "关联批次编号"), ("status", "批次状态"), ("started_at", "开始时间"), ("ended_at", "结束时间"),
             ("total_approvals", "采集审批数"), ("audit_done", "核验完成（无待复核项）"), ("manual_review", "需人工复核审批数"),
             ("failed_items", "采集/下载失败审批数"), ("mismatch_or_missing_findings", "明确异常与缺失发现数"),
             ("review_findings", "待人工复核提示数"), ("reviewed_findings", "已人工处理发现数"),
@@ -128,14 +154,21 @@ def generate_report(session_factory, run_id: str, cfg: dict) -> dict:
         _style_sheet(ws)
 
         ws = wb.create_sheet("审批汇总")
-        ws.append(["审批编号", "类型", "申请人", "部门", "金额", "币种", "业务状态", "采集流水线状态", "明确异常/缺失数", "待复核数", "附件数", "更新时间", "本地附件目录"])
+        ws.append(["审批编号", "类型", "申请人", "部门", "申请金额", "核对票据/清单合计", "金额差额", "金额核对结论", "币种", "业务状态", "采集流水线状态", "附件数", "更新时间", "本地附件目录"])
         for a in approvals:
             rs = [r for r in results if r.approval_id == a.id]
-            mm = sum(1 for r in rs if r.status in {"MISMATCH", "MISSING"})
-            rv = sum(1 for r in rs if r.status in {"REVIEW", "ERROR"})
+            am_row = next((r for r in rs if r.rule_id == "AMOUNT_MATCH"), None)
+            am_st = am_row.status if am_row else "PENDING"
+            try:
+                am_comp = json.loads(am_row.comparison_json or "{}") if am_row else {}
+            except Exception:
+                am_comp = {}
+            other_sum = am_comp.get("list_total") or am_comp.get("receipt_sum") or am_comp.get("payment_amount") or ""
+            am_diff = am_comp.get("diff") or ""
+            am_st_label = {"PASS": "金额一致（通过）", "MISMATCH": "金额不一致", "REVIEW": "待确认", "PENDING": "待核验"}.get(am_st, am_st)
             atts = [x for x in attachments if x.approval_id == a.id and x.storage_path]
             folder = str(Path(atts[0].storage_path).parent) if atts else ""
-            ws.append([a.external_approval_id, a.approval_type, a.applicant, a.department, a.amount, a.currency, a.status, a.pipeline_status, mm, rv, len(atts), a.updated_at, folder])
+            ws.append([a.external_approval_id, a.approval_type, a.applicant, a.department, a.amount, other_sum, am_diff, am_st_label, a.currency, a.status, a.pipeline_status, len(atts), a.updated_at, folder])
         _style_sheet(ws, [8])
 
         ws = wb.create_sheet("审批字段")
@@ -187,6 +220,8 @@ def generate_report(session_factory, run_id: str, cfg: dict) -> dict:
         ws = wb.create_sheet("系统失败与日志")
         ws.append(["审批编号", "步骤", "状态", "重试/尝试次数", "错误码", "错误信息", "诊断截图/证据", "结束时间"])
         for st in steps:
+            if approval_ids is not None and st.approval_id not in approval_pks:
+                continue
             if st.status == "FAILED" or st.error_code:
                 ws.append([ext_map.get(st.approval_id, st.approval_id), st.step_name, st.status, st.attempt, st.error_code, st.error_message, st.evidence_path, st.ended_at])
         _style_sheet(ws, [3])

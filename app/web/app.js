@@ -397,9 +397,43 @@ async function resumeSelectedRun() {
   } catch (e) { toast(e.message, 4500); }
 }
 
-function downloadReport() {
-  if (!state.runId) return toast('暂无可下载报告的批次');
-  window.open('/api/report?run_id=' + encodeURIComponent(state.runId), '_blank');
+async function downloadReport() {
+  const btn = document.getElementById('btnReport');
+  const isDone = state.filter === 'done_list';
+  const isExc = state.filter === 'exception';
+  const params = new URLSearchParams({
+    pending_only: isDone ? '0' : '1',
+    done_only: isDone ? '1' : '0',
+    scope_filter: isExc ? 'exception' : '',
+  });
+  if (btn) { btn.disabled = true; btn.textContent = '正在导出…'; }
+  try {
+    const resp = await fetch('/api/report?' + params.toString());
+    if (!resp.ok) {
+      let msg = `导出失败（HTTP ${resp.status}）`;
+      try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) {}
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    if (!blob.size) throw new Error('导出的文件为空');
+    let fname = `审批核验报告_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    if (m) fname = decodeURIComponent(m[1]);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    toast(`已导出 Excel（${isDone ? '已处理' : (isExc ? '金额异常/待确认' : '待处理')}单据）`, 3500);
+  } catch (e) {
+    toast('导出失败：' + (e.message || e), 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '导出 Excel'; }
+  }
 }
 
 async function loadApprovals() {
