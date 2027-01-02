@@ -457,6 +457,7 @@ async function saveFetchConfig() {
     document.getElementById('fcScopeSelect').value = cfg.scope;
     document.getElementById('fcMaxCardsInput').value = cfg.max_cards;
     toast(`抓取设置已保存：${cfg.scope === 'history_done' ? '历史已处理单' : '仅新审批中单'}，上限 ${cfg.max_cards} 张`, 3600);
+    closeSettingsModal();
     return true;
   } catch (e) {
     toast('保存失败：' + e.message, 4000);
@@ -2277,7 +2278,11 @@ async function saveScheduleSettings(silent) {
     renderScheduleSummaryText(v);
     renderScheduleHistory(v.history || []);
     pollSchedulePill();
-    if (!silent) toast(enabled ? `定时任务已开启：${v.summary}` : '定时任务已保存（当前为关闭状态）', 4200);
+    if (!silent) {
+      toast(enabled ? `定时任务已开启：${v.summary}` : '定时任务已保存（当前为关闭状态）', 4200);
+      closeScheduleModal();
+      closeSettingsModal();
+    }
     return true;
   } catch (e) {
     toast('保存定时设置失败：' + e.message, 4800);
