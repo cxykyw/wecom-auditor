@@ -1231,6 +1231,8 @@ function renderAmountAuditBlock(d) {
   const sheetWarnHtml = sheetWarnBriefHtml(sheetWarn);
   const diffNum = parseNum(comp.diff);
   const diffAbs = diffNum !== null ? Math.abs(diffNum) : (formAmt !== null && otherAmt !== null ? Math.abs(formAmt - otherAmt) : null);
+  // 列表实付口径优先时，标签显示「费用清单实付合计」以区分未分摊票面合计
+  const otherLabelFixed = (otherLabel === '费用清单合计' && comp.basis_note) ? '费用清单实付合计' : otherLabel;
   const diffDir = (formAmt !== null && otherAmt !== null) ? (formAmt > otherAmt ? '申请金额多报 / 高于票据' : (formAmt < otherAmt ? '申请金额低于票据合计' : '无差额')) : '';
 
   let level = 'pending';
@@ -1245,7 +1247,7 @@ function renderAmountAuditBlock(d) {
   let breakdownHtml = '';
   const parts = [];
   if ((level === 'fail' || level === 'review' || level === 'na') && formAmt !== null && otherAmt !== null) {
-    parts.push(`<div class="amt-calc-line">申请 ¥${fmtAmt(formAmt.toFixed(2))} − ${otherLabel} ¥${fmtAmt(otherAmt.toFixed(2))} = <b class="${diffAbs && diffAbs >= 0.01 ? 'red' : ''}">${diffNum !== null && diffNum < 0 ? '−' : ''}¥${fmtAmt((diffAbs || 0).toFixed(2))}</b>${diffDir && diffAbs >= 0.01 ? `<span class="amt-dir">${esc(diffDir)}</span>` : ''}</div>`);
+    parts.push(`<div class="amt-calc-line">申请 ¥${fmtAmt(formAmt.toFixed(2))} − ${otherLabelFixed} ¥${fmtAmt(otherAmt.toFixed(2))} = <b class="${diffAbs && diffAbs >= 0.01 ? 'red' : ''}">¥${fmtAmt((diffAbs || 0).toFixed(2))}</b>${diffDir && diffAbs >= 0.01 ? `<span class="amt-dir">${esc(diffDir)}</span>` : ''}</div>`);
   }
   const cItems = Array.isArray(comp.receipt_items) ? comp.receipt_items : [];
   if (cItems.length) {

@@ -471,7 +471,34 @@ class AmountMatchRule:
                 return [Finding(self.rule_id, ver, "amount", "PASS", "MEDIUM", msg, comp)]
             quotes = ctx.by_name.get("quote_total", [])
             if not quotes:
-                # 1) 优先核对货拉拉/物流收款凭证（按订单编号去重，多页 PDF 全量计入）
+                # 1) 优先按申请人报销明细 Excel 的「业务费用金额/合计」核对：
+                #    明细表里往往已注明「供应商承担XX 实付XX / 供应商代叫」，其分摊后的列合计才是本次公司实报金额；
+                #    收款凭证 PDF 是未分摊的平台票面全额，不能反过来盖过申请人已分摊的清单合计。
+                ex_val0, ex_note0, _, ex_ok0 = _best_excel_match_for_form(ctx, form_amt, tol)
+                if ex_ok0 and ex_val0 is not None:
+                    diff0 = (form_amt - ex_val0).quantize(Decimal("0.01"))
+                    logistics_agg0 = _collect_logistics_for_ctx(ctx)
+                    comp0 = {
+                        "form_amount": fmt_money(form_amt),
+                        "list_total": fmt_money(ex_val0),
+                        "diff": fmt_money(diff0),
+                        "tolerance": str(tol),
+                        "receipt_items": [{"name": ex_note0[:100], "amount": fmt_money(ex_val0), "invoice_no": "", "basis_label": "费用清单业务金额合计"}],
+                    }
+                    if abs(diff0) <= tol:
+                        # 若收款凭证票面总额大于清单实报合计（存在供应商分摊），附一条说明放进 message（仍判 PASS 一致）
+                        l_tot0 = parse_money(logistics_agg0.get("dedup_total") or "")
+                        extra_note = ""
+                        if l_tot0 and l_tot0 > ex_val0 + tol and logistics_agg0.get("order_count"):
+                            extra_note = f"（收款凭证票面全额 ¥{fmt_money(l_tot0)} 与清单实付差额 ¥{fmt_money(l_tot0 - ex_val0)} 为供应商分摊/承担部分，已按清单实付口径核对）"
+                            comp0["list_total_note"] = extra_note
+                        return [Finding(
+                            self.rule_id, ver, "amount", "PASS", "INFO",
+                            f"申请金额 ¥{fmt_money(form_amt)} 与费用清单合计 ¥{fmt_money(ex_val0)} 一致{extra_note}",
+                            comp0,
+                        )]
+
+                # 2) Excel 清单未与申请吻合时，再核对货拉拉/物流收款凭证（按订单编号去重，多页 PDF 全量计入）
                 logistics_agg = _collect_logistics_for_ctx(ctx)
                 if logistics_agg["order_count"] + logistics_agg["no_order_count"] > 0:
                     l_total = parse_money(logistics_agg["dedup_total"]) or Decimal("0")
