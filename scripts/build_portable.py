@@ -139,6 +139,12 @@ def copy_sources(target: Path):
         if src.is_file():
             (target / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, target / f)
+    # 内置企业微信官方 wecom-cli 独立二进制（智能机器人免建群私聊推送用，无需 Node 环境）
+    wc_exe = ROOT / "vendor" / "wecom-cli" / "wecom-cli.exe"
+    if wc_exe.is_file():
+        wc_dst = target / "vendor" / "wecom-cli"
+        wc_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(wc_exe, wc_dst / "wecom-cli.exe")
     # 本机私有视觉模型配置（仅打包到本地绿色压缩包供本人换电脑使用；切勿把 release 上传公开仓库）
     local_cfg = ROOT / "config" / "local.yaml"
     if local_cfg.is_file():
@@ -175,7 +181,7 @@ def verify_runtime(target: Path):
     }
     test_code = (
         "import yaml, sqlalchemy, openpyxl, docx, pptx, reportlab, PIL, pypdf, win32gui, uiautomation; "
-        "import app.server, app.compare, app.notify, app.scheduler, app.fetch_config, app.token_usage, audit.ai_full_parse, audit.payment_voucher, audit.pdf_vision; "
+        "import app.server, app.compare, app.notify, app.wecom_aibot_push, app.scheduler, app.fetch_config, app.token_usage, audit.ai_full_parse, audit.payment_voucher, audit.pdf_vision; "
         "import orchestration.runner, reporting, automation; "
         "import adapters.wecom_win.live_collector; "
         "import cv2, shapely, pyclipper; "

@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
     "enabled": False,
     "webhook_url": "",
-    "channel": "auto",           # auto | wecom | pushplus | wxpusher | feishu | dingtalk | custom
+    "channel": "auto",           # auto | wecom | wecom_aibot | pushplus | wxpusher | feishu | dingtalk | custom
     "on_scheduled": True,        # 定时自动抓取完成后推送
     "on_manual": False,          # 手动点击「开始抓取」完成后也推送
     "only_when_issues": False,   # 仅在有新单、金额异常或抓取失败时推送（静默空轮次）
@@ -34,7 +34,8 @@ DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
 
 CHANNEL_NAMES = {
     "auto": "自动识别",
-    "wecom": "企业微信群机器人（最推荐）",
+    "wecom": "企业微信群机器人（群 Webhook）",
+    "wecom_aibot": "企业微信智能机器人私聊推送（免建群 · 官方 wecom-cli）",
     "pushplus": "个人微信私聊推送（PushPlus 扫码关注即可）",
     "wxpusher": "个人微信私聊推送（WxPusher SPT）",
     "feishu": "飞书群机器人",
@@ -112,6 +113,18 @@ def normalize_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     ch = str(cfg.get("channel") or "auto")
     if ch not in CHANNEL_NAMES:
         ch = "auto"
+    if ch == "wecom_aibot":
+        # 智能机器人私聊推送：webhook_url 字段复用为可选的目标 chat_id（留空=发给授权人本人），不做 URL 格式校验
+        cfg["webhook_url"] = str(cfg.get("webhook_url") or "").strip()
+        cfg["channel"] = "wecom_aibot"
+        cfg["on_scheduled"] = bool(cfg.get("on_scheduled", True))
+        cfg["on_manual"] = bool(cfg.get("on_manual", False))
+        cfg["only_when_issues"] = bool(cfg.get("only_when_issues", False))
+        cfg["notify_skipped"] = bool(cfg.get("notify_skipped", True))
+        cfg["mention_mobiles"] = str(cfg.get("mention_mobiles") or "").strip()
+        cfg["keyword"] = str(cfg.get("keyword") or "审批").strip() or "审批"
+        return cfg
+
     norm_url, norm_ch = normalize_webhook_input(str(cfg.get("webhook_url") or ""), ch)
     cfg["webhook_url"] = norm_url
     cfg["channel"] = norm_ch if ch in ("auto", "wecom", "pushplus", "wxpusher") and norm_ch else ch
@@ -268,6 +281,19 @@ def send_webhook(
     ch = detect_channel(norm_url or raw_input, norm_ch if channel != "auto" else "auto")
     if ch == "auto":
         ch = norm_ch
+
+    # 0) 企业微信官方智能机器人私聊推送（wecom-cli，无需建群）
+    if ch == "wecom_aibot":
+        from app.wecom_aibot_push import resolve_owner_chat_id, send_aibot_markdown
+
+        target = raw_input.strip()
+        if target.startswith("chat_id="):
+            target = target[8:].strip()
+        if not target:
+            target, _ = resolve_owner_chat_id()
+        if not target:
+            return False, "请先扫码授权企业微信智能机器人（或在下拉框选择一个目标会话）"
+        return send_aibot_markdown(target, title, markdown_text, timeout=max(20, timeout))
 
     # 1) PushPlus（扫码关注公众号即可推个人微信，token 或完整链接都支持）
     if ch == "pushplus":

@@ -12,3 +12,5 @@ __pycache__/
 .DS_Store
 vendor/poppler/
 .qoder-input-images/
+
+vendor/wecom-cli/

@@ -647,7 +647,8 @@
           <div class="sc-row">
             <label class="sc-lbl">推送方式</label>
             <select id="ntChannelSelect" class="input" style="flex:1" onchange="renderNotifyPlaceholder()">
-              <option value="wecom">方式一（路径A）：企业微信群「消息推送」（原群机器人 · 官方免费）</option>
+              <option value="wecom_aibot">方式二（推荐·免建群）：推到我企业微信私聊（智能机器人 · 扫码即用）</option>
+              <option value="wecom">方式一：推企业微信群「消息推送」（原群机器人 Webhook）</option>
               <option value="pushplus">推给我个人微信 · PushPlus（扫码关注公众号即可，免建群）</option>
               <option value="wxpusher">推给我个人微信 · WxPusher SPT（极简令牌）</option>
               <option value="auto">按地址自动识别平台</option>
@@ -662,6 +663,29 @@
             <div style="flex:1">
               <textarea id="ntWebhookInput" class="input" rows="2" style="width:100%;box-sizing:border-box;font-size:12.5px" placeholder=""></textarea>
               <div class="small muted" id="ntSavedUrlHint" style="margin-top:3px"></div>
+            </div>
+          </div>
+
+          <div class="sc-row" id="ntAibotPanel" style="display:none">
+            <label class="sc-lbl">机器人授权</label>
+            <div style="flex:1">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <span id="ntAibotStateText" class="small" style="font-weight:600">检查授权状态…</span>
+                <button type="button" class="btn btn-sm btn-primary" id="btnAibotQrStart" onclick="startAibotQrAuth()">扫码授权机器人</button>
+                <button type="button" class="btn btn-sm btn-outline" id="btnAibotQrCancel" style="display:none" onclick="cancelAibotQrAuth()">取消扫码</button>
+              </div>
+              <div id="ntAibotQrBox" style="display:none;margin-top:10px;padding:12px;border:1px dashed #cbd5e1;border-radius:8px;text-align:center;background:#f8fafc">
+                <img id="ntAibotQrImg" alt="企业微信扫码二维码" style="width:200px;height:200px;object-fit:contain;background:#fff;display:none;margin:0 auto" />
+                <div class="small muted" id="ntAibotQrMsg" style="margin-top:6px">正在生成二维码，请稍候…</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap">
+                <span class="small" style="color:#475569;white-space:nowrap">推送给谁：</span>
+                <select id="ntAibotTarget" class="input" style="flex:1;min-width:180px">
+                  <option value="">我自己（授权人企业微信私聊）</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-outline" onclick="refreshAibotSessions()">选择最近会话</button>
+              </div>
+              <div class="small muted" style="margin-top:4px">默认直接发到你自己的企业微信私聊，<b>不用建任何群</b>；想发到群或同事，需对方先给机器人发过一句话，再点「选择最近会话」。</div>
             </div>
           </div>
 

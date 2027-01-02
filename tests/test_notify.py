@@ -94,6 +94,42 @@ def test_send_webhook_against_local_receiver():
         srv.server_close()
 
 
+def test_wecom_aibot_channel_config_and_send(monkeypatch, tmp_path):
+    """智能机器人私聊推送：允许 webhook_url 留空（发给授权人自己），发送时调用 wecom-cli markdown 发送。"""
+    cfg = normalize_notify_config({"enabled": True, "channel": "wecom_aibot", "webhook_url": ""})
+    assert cfg["enabled"] is True and cfg["channel"] == "wecom_aibot" and cfg["webhook_url"] == ""
+
+    store = NotifyStore(tmp_path)
+    saved = store.save({"enabled": True, "channel": "wecom_aibot", "webhook_url": "ZhangSan01"})
+    assert saved["webhook_url"] == "ZhangSan01"
+
+    import app.wecom_aibot_push as wp
+
+    sent_calls = []
+    def fake_run(args, timeout=20):
+        sent_calls.append(args)
+        return 0, '{"errcode": 0}', ""
+
+    monkeypatch.setattr(wp, "run_wecom_cli", fake_run)
+    ok, msg = send_webhook("ZhangSan01", "wecom_aibot", "测试标题", "正文 **加粗**", "正文")
+    assert ok is True, msg
+    assert sent_calls and sent_calls[0][:3] == ["message", "aibot", "send"]
+    payload = json.loads(sent_calls[0][4])
+    assert payload["chat_id"] == "ZhangSan01" and payload["msg_type"] == "markdown"
+    assert "测试标题" in payload["markdown"]["content"]
+
+
+def test_resolve_owner_chat_id_parses_context(monkeypatch):
+    import app.wecom_aibot_push as wp
+
+    def fake_run(args, timeout=25):
+        return 0, json.dumps({"extra_identity_context": "机器人ID: bot123；当前授权人（授权人ID）: zhangsan_wecom，可为该用户发送消息"}), ""
+
+    monkeypatch.setattr(wp, "run_wecom_cli", fake_run)
+    cid, label = wp.resolve_owner_chat_id()
+    assert cid == "zhangsan_wecom" and "私聊" in label
+
+
 def test_normalize_webhook_input_simplified_keys():
     u, ch = normalize_webhook_input("9a8b7c6d-1234-5678-9012-abcdef123456", "auto")
     assert u == "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=9a8b7c6d-1234-5678-9012-abcdef123456"

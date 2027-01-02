@@ -114,7 +114,7 @@ def _notify_push_result(run_id: str = "", trigger: str = "scheduled", status_kin
     from app.notify import build_run_summary_message, send_webhook
 
     cfg = _notify_store().load()
-    if not cfg.get("enabled") or not cfg.get("webhook_url"):
+    if not cfg.get("enabled") or (not cfg.get("webhook_url") and cfg.get("channel") != "wecom_aibot"):
         return {"sent": False, "skipped_by_rule": True, "message": "消息推送未开启或未配置 Webhook"}
 
     is_manual = trigger in ("manual_fetch",)
@@ -879,6 +879,30 @@ class Handler(BaseHTTPRequestHandler):
                 out["last_status"] = _read_notify_status()
                 out["channels"] = CHANNEL_NAMES
                 self._send_json(out)
+            elif path == "/api/notify/aibot-status":
+                from app.wecom_aibot_push import get_aibot_status, get_qr_auth_status
+
+                st = get_aibot_status(refresh_identity=False)
+                self._send_json({**st, "qr": get_qr_auth_status()})
+            elif path == "/api/notify/aibot-sessions":
+                from app.wecom_aibot_push import list_recent_sessions
+
+                ok_s, data_s = list_recent_sessions()
+                self._send_json({"ok": ok_s, "sessions": data_s if ok_s else [], "message": "" if ok_s else str(data_s)})
+            elif path == "/api/notify/aibot-qr.png":
+                from app.wecom_aibot_push import read_qr_png_bytes
+
+                png = read_qr_png_bytes()
+                if not png:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
             elif path == "/api/compare/approvals":
                 self._send_json({"approvals": CTX.compare.list_approvals()})
             elif path == "/api/compare/samples":
@@ -1023,19 +1047,33 @@ class Handler(BaseHTTPRequestHandler):
                 for k, v in (body or {}).items():
                     if k in DEFAULT_NOTIFY_KEYS:
                         merged[k] = v
-                # 前端留空 webhook_url 表示保留原地址；若显式传 clear_url 则清空
-                if body.get("webhook_url") == "" and not body.get("clear_url"):
+                # 前端留空 webhook_url 表示保留原地址；若显式传 clear_url 或切换到智能机器人私聊模式则允许清空
+                is_aibot = (body.get("channel") or cur.get("channel")) == "wecom_aibot"
+                if body.get("webhook_url") == "" and (not body.get("clear_url")) and not is_aibot:
                     merged["webhook_url"] = cur.get("webhook_url", "")
                 clean = normalize_notify_config(merged)
                 _notify_store().save(clean)
                 self._send_json({"ok": True, "enabled": clean["enabled"]})
+            elif path == "/api/notify/aibot-qr-start":
+                from app.wecom_aibot_push import start_qr_auth
+
+                r = start_qr_auth()
+                self._send_json(r)
+            elif path == "/api/notify/aibot-qr-cancel":
+                from app.wecom_aibot_push import cancel_qr_auth
+
+                self._send_json({"ok": True, **cancel_qr_auth()})
             elif path == "/api/notify/test":
                 from app.notify import build_run_summary_message, send_webhook
 
                 cur = _notify_store().load()
-                url = str(body.get("webhook_url") or "").strip() or cur.get("webhook_url", "")
                 channel = str(body.get("channel") or cur.get("channel") or "auto")
-                if not url:
+                if channel == "wecom_aibot":
+                    # 测试时优先用前端传入的 chat_id，未传则读已保存的 chat_id，都没有则发给授权人自己
+                    url = str(body.get("webhook_url") or "").strip()
+                else:
+                    url = str(body.get("webhook_url") or "").strip() or cur.get("webhook_url", "")
+                if not url and channel != "wecom_aibot":
                     raise ValueError("请先填写群机器人的 Webhook 地址再测试推送")
                 from datetime import datetime as _dt
                 title, md, plain = build_run_summary_message({

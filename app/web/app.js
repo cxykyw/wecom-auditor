@@ -2291,6 +2291,9 @@ async function saveScheduleSettings(silent) {
 }
 
 // ---------------- 完成后消息推送设置 ----------------
+let aibotQrPollTimer = null;
+let aibotSavedTarget = '';
+
 async function openNotifyModal() {
   closeScheduleModal();
   document.getElementById('notifyModal').style.display = 'flex';
@@ -2298,8 +2301,8 @@ async function openNotifyModal() {
   try {
     const n = await api('/api/notify');
     document.getElementById('ntEnabledInput').checked = !!n.enabled;
-    // 未配置过地址时默认停在「方式一（路径A）」，让入口一眼可见
-    const savedCh = (n.webhook_url && n.channel && n.channel !== 'auto') ? n.channel : 'wecom';
+    const savedCh = n.channel && n.channel !== 'auto' ? n.channel : 'wecom_aibot';
+    aibotSavedTarget = n.webhook_url || '';
     document.getElementById('ntChannelSelect').value = savedCh;
     document.getElementById('ntOnScheduledInput').checked = n.on_scheduled !== false;
     document.getElementById('ntOnManualInput').checked = !!n.on_manual;
@@ -2307,8 +2310,8 @@ async function openNotifyModal() {
     document.getElementById('ntOnlyIssuesInput').checked = !!n.only_when_issues;
     document.getElementById('ntMentionInput').value = n.mention_mobiles || '';
     const input = document.getElementById('ntWebhookInput');
-    input.value = '';
-    document.getElementById('ntSavedUrlHint').textContent = n.webhook_url
+    input.value = n.channel === 'wecom_aibot' ? '' : '';
+    document.getElementById('ntSavedUrlHint').textContent = n.webhook_url && n.channel !== 'wecom_aibot'
       ? `当前保存地址：${n.webhook_masked || n.webhook_url}`
       : '尚未保存 Webhook 地址';
     renderNotifyPlaceholder();
@@ -2319,13 +2322,131 @@ async function openNotifyModal() {
 
 function closeNotifyModal() {
   document.getElementById('notifyModal').style.display = 'none';
+  if (aibotQrPollTimer) { clearInterval(aibotQrPollTimer); aibotQrPollTimer = null; }
   pollSchedulePill();
+}
+
+async function refreshAibotAuthState() {
+  const stEl = document.getElementById('ntAibotStateText');
+  try {
+    const s = await api('/api/notify/aibot-status');
+    if (!s.installed) {
+      stEl.textContent = '✕ 缺少 wecom-cli 运行组件';
+      stEl.style.color = '#e0342f';
+      return null;
+    }
+    if (s.authorized) {
+      stEl.textContent = '✔ 机器人已授权（可直接发测试消息）';
+      stEl.style.color = '#16a34a';
+    } else {
+      stEl.textContent = '未授权 · 点击「扫码授权机器人」后用手机企微扫码';
+      stEl.style.color = '#d97706';
+    }
+    if (s.qr && s.qr.running) {
+      renderAibotQrBox(s.qr);
+    } else if (s.qr && s.qr.authorized && document.getElementById('ntAibotQrBox').style.display !== 'none') {
+      renderAibotQrBox(s.qr);
+      stopAibotQrPolling(true);
+    }
+    return s;
+  } catch (e) {
+    stEl.textContent = '授权状态查询失败：' + e.message;
+    stEl.style.color = '#e0342f';
+    return null;
+  }
+}
+
+function renderAibotQrBox(qr) {
+  const box = document.getElementById('ntAibotQrBox');
+  const img = document.getElementById('ntAibotQrImg');
+  const msg = document.getElementById('ntAibotQrMsg');
+  const btnCancel = document.getElementById('btnAibotQrCancel');
+  box.style.display = '';
+  btnCancel.style.display = qr.running ? '' : 'none';
+  if (qr.has_qr_png) {
+    const src = `/api/notify/aibot-qr.png?t=${Date.now()}`;
+    if (img.getAttribute('src') !== src) img.src = src;
+    img.style.display = '';
+  }
+  if (qr.authorized) {
+    msg.textContent = '✔ 扫码授权成功！现在可以点下方「发送测试消息」验证，或勾选总开关保存。';
+    msg.style.color = '#16a34a';
+  } else if (qr.error) {
+    msg.textContent = qr.error;
+    msg.style.color = '#e0342f';
+  } else if (qr.running) {
+    msg.textContent = '请用手机「企业微信」App 扫描上方二维码完成授权（页面会自动识别结果）';
+    msg.style.color = '#475569';
+  }
+}
+
+function startAibotQrPolling() {
+  if (aibotQrPollTimer) clearInterval(aibotQrPollTimer);
+  aibotQrPollTimer = setInterval(refreshAibotAuthState, 2000);
+}
+
+function stopAibotQrPolling(keepBox) {
+  if (aibotQrPollTimer) { clearInterval(aibotQrPollTimer); aibotQrPollTimer = null; }
+  document.getElementById('btnAibotQrCancel').style.display = 'none';
+  if (!keepBox) document.getElementById('ntAibotQrBox').style.display = 'none';
+}
+
+async function startAibotQrAuth() {
+  const btn = document.getElementById('btnAibotQrStart');
+  btn.disabled = true;
+  btn.textContent = '正在生成二维码…';
+  document.getElementById('ntAibotQrBox').style.display = '';
+  document.getElementById('ntAibotQrMsg').textContent = '正在向企业微信服务器申请二维码…';
+  try {
+    const r = await postJson('/api/notify/aibot-qr-start', {});
+    if (!r.ok) {
+      toast(r.message || '二维码生成失败', 4500);
+      document.getElementById('ntAibotQrMsg').textContent = r.message || '二维码生成失败';
+    } else {
+      renderAibotQrBox(r);
+      startAibotQrPolling();
+    }
+  } catch (e) {
+    toast('启动扫码失败：' + e.message, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '扫码授权机器人';
+  }
+}
+
+async function cancelAibotQrAuth() {
+  try { await postJson('/api/notify/aibot-qr-cancel', {}); } catch (e) {}
+  stopAibotQrPolling(false);
+  refreshAibotAuthState();
+}
+
+async function refreshAibotSessions() {
+  try {
+    const r = await api('/api/notify/aibot-sessions');
+    if (!r.ok) { toast(r.message || '获取会话列表失败', 4200); return; }
+    const sel = document.getElementById('ntAibotTarget');
+    sel.innerHTML = '<option value="">我自己（授权人企业微信私聊）</option>' + (r.sessions || []).map(s => {
+      const tag = s.chat_type === 'group' ? '[群聊]' : '[单聊]';
+      return `<option value="${esc(s.chat_id)}">${tag} ${esc(s.chat_name)}（${esc(s.last_msg_time || '')}）</option>`;
+    }).join('');
+    if (aibotSavedTarget && !sel.querySelector(`option[value="${CSS.escape(aibotSavedTarget)}"]`)) {
+      const opt = document.createElement('option');
+      opt.value = aibotSavedTarget;
+      opt.textContent = '已保存的目标会话';
+      sel.appendChild(opt);
+    }
+    if (aibotSavedTarget) sel.value = aibotSavedTarget;
+    toast(`已获取 ${(r.sessions || []).length} 个最近会话，可在下拉框中选择`, 3200);
+  } catch (e) {
+    toast('获取会话失败：' + e.message, 4200);
+  }
 }
 
 function renderNotifyPlaceholder() {
   const ch = document.getElementById('ntChannelSelect').value;
   const examples = {
     auto: '粘贴企微群机器人 Webhook 链接，或直接只粘贴 key（一串 UUID）',
+    wecom_aibot: '',
     wecom: '粘贴完整 Webhook 链接，或直接只粘贴 key：例如 9a8b7c6d-1234-5678-9012-abcdef123456',
     pushplus: '粘贴 PushPlus 个人 token（在 pushplus.plus 微信扫码登录后复制），无需建群',
     wxpusher: '粘贴 WxPusher SPT（形如 SPT_xxxxx），可在 wxpusher.zjiecode.com 微信扫码获取',
@@ -2336,11 +2457,35 @@ function renderNotifyPlaceholder() {
   const input = document.getElementById('ntWebhookInput');
   input.placeholder = examples[ch] || examples.auto;
   const isWxBot = ch === 'wecom' || ch === 'auto';
+  const isAibot = ch === 'wecom_aibot';
   document.getElementById('ntMentionRow').style.display = isWxBot ? '' : 'none';
+  input.parentElement.parentElement.style.display = isAibot ? 'none' : '';
+  document.getElementById('ntAibotPanel').style.display = isAibot ? '' : 'none';
   document.getElementById('ntUrlLabel').textContent = ch === 'pushplus' || ch === 'wxpusher' ? 'Token / SPT' : 'Webhook / key';
 
+  if (isAibot) {
+    refreshAibotAuthState();
+    const sel = document.getElementById('ntAibotTarget');
+    if (aibotSavedTarget) {
+      let opt = sel.querySelector('option[value="__saved__"]');
+      if (!opt) {
+        opt = document.createElement('option');
+        opt.value = '__saved__';
+        opt.dataset.real = aibotSavedTarget;
+        sel.appendChild(opt);
+      }
+      opt.value = aibotSavedTarget;
+      opt.textContent = '当前已选目标会话（点「选择最近会话」刷新列表）';
+      sel.value = aibotSavedTarget;
+    }
+  } else {
+    stopAibotQrPolling(false);
+  }
+
   const guide = document.getElementById('ntGuideBox');
-  if (ch === 'pushplus') {
+  if (isAibot) {
+    guide.innerHTML = '<b>方式二（推荐）：推到你自己的企业微信私聊 · 免建群 · 腾讯官方通道</b><br/>1. 点下方「<b>扫码授权机器人</b>」，用手机企业微信 App 扫码绑定官方智能机器人；<br/>2. 扫码完成后直接点「<b>发送测试消息</b>」验证（会发到你和机器人的企微私聊里）；<br/>3. 确认收到后勾选「启用完成消息推送」并点「保存并生效」。<br/><span style="font-size:11.5px;color:#475569">说明：走的是企业微信官方智能机器人接口（wecom-cli），不经过第三方平台、不需要建群或群管理员权限。凭据仅保存在你本机。</span>';
+  } else if (ch === 'pushplus') {
     guide.innerHTML = '<b>推到你个人微信（不用建群、不用管理员权限）</b><br/>1. 微信扫码访问 <b>pushplus.plus</b> 关注「pushplus推送加」公众号并登录<br/>2. 在个人中心复制你的 <b>token</b>（一串 32 位字符）粘贴到下方即可';
   } else if (ch === 'wxpusher') {
     guide.innerHTML = '<b>推到你个人微信（WxPusher 极简 SPT 模式）</b><br/>1. 微信扫码打开 <b>wxpusher.zjiecode.com</b> 获取个人极简推送令牌 SPT<br/>2. 将 <b>SPT_</b> 开头的令牌粘贴到下方即可';
@@ -2355,12 +2500,13 @@ async function testNotifyWebhook() {
   const url = document.getElementById('ntWebhookInput').value.trim();
   const channel = document.getElementById('ntChannelSelect').value;
   const mention = document.getElementById('ntMentionInput').value.trim();
+  const targetId = channel === 'wecom_aibot' ? document.getElementById('ntAibotTarget').value : url;
   try {
     btn.disabled = true;
     btn.textContent = '发送中…';
     resEl.style.color = '#475569';
-    resEl.textContent = '正在向机器人发送测试消息…';
-    const r = await postJson('/api/notify/test', { webhook_url: url, channel, mention_mobiles: mention });
+    resEl.textContent = channel === 'wecom_aibot' ? '正在通过企业微信智能机器人发送测试消息…' : '正在向机器人发送测试消息…';
+    const r = await postJson('/api/notify/test', { webhook_url: targetId, channel, mention_mobiles: mention });
     resEl.style.color = r.ok ? '#16a34a' : '#e0342f';
     resEl.textContent = (r.ok ? '✔ ' : '✕ ') + (r.message || '');
   } catch (e) {
@@ -2373,17 +2519,23 @@ async function testNotifyWebhook() {
 }
 
 async function saveNotifySettings() {
+  const channel = document.getElementById('ntChannelSelect').value;
   const body = {
     enabled: document.getElementById('ntEnabledInput').checked,
-    channel: document.getElementById('ntChannelSelect').value,
+    channel,
     on_scheduled: document.getElementById('ntOnScheduledInput').checked,
     on_manual: document.getElementById('ntOnManualInput').checked,
     notify_skipped: document.getElementById('ntNotifySkippedInput').checked,
     only_when_issues: document.getElementById('ntOnlyIssuesInput').checked,
     mention_mobiles: document.getElementById('ntMentionInput').value.trim(),
   };
-  const url = document.getElementById('ntWebhookInput').value.trim();
-  if (url) body.webhook_url = url;
+  if (channel === 'wecom_aibot') {
+    body.webhook_url = document.getElementById('ntAibotTarget').value || '';
+    body.clear_url = !body.webhook_url;
+  } else {
+    const url = document.getElementById('ntWebhookInput').value.trim();
+    if (url) body.webhook_url = url;
+  }
   try {
     await postJson('/api/notify', body);
     toast('消息推送设置已保存并生效', 3500);
