@@ -123,11 +123,16 @@ def test_resolve_owner_chat_id_parses_context(monkeypatch):
     import app.wecom_aibot_push as wp
 
     def fake_run(args, timeout=25):
-        return 0, json.dumps({"extra_identity_context": "机器人ID: bot123；当前授权人（授权人ID）: zhangsan_wecom，可为该用户发送消息"}), ""
+        ctx = (
+            "<extra_identity_context>\n机器人身份：\n名字：rick的机器人\nID：aibf2luxx4zVxkwZQ1D1JB3mxlQMx7UX5HN\n"
+            "授权真人用户身份：\n名字：rick  \nID：wosvgxEwAAx2i4gEhyCx6b1YxlR8Wsjg\n"
+            "CLI 调用一定由你的机器人身份代用户执行。\n</extra_identity_context>"
+        )
+        return 0, json.dumps({"extra_identity_context": ctx}), ""
 
     monkeypatch.setattr(wp, "run_wecom_cli", fake_run)
     cid, label = wp.resolve_owner_chat_id()
-    assert cid == "zhangsan_wecom" and "私聊" in label
+    assert cid == "wosvgxEwAAx2i4gEhyCx6b1YxlR8Wsjg" and "rick" in label and "私聊" in label
 
 
 def test_normalize_webhook_input_simplified_keys():

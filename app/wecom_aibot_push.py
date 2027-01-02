@@ -189,13 +189,18 @@ def get_aibot_status(refresh_identity: bool = False) -> dict[str, Any]:
         "default_chat_label": "",
     }
 
-    # 检查是否有缓存的授权人 userid
-    cached_file = get_wecom_cli_config_dir() / "push_target_cache.json"
+    # 检查是否有缓存的授权人 userid（校验合法性，旧版本错误缓存如 "ID" 自动丢弃）
+    cached_file = _cached_target_path()
     if cached_file.is_file():
         try:
             cached = json.loads(cached_file.read_text(encoding="utf-8"))
-            info["default_chat_id"] = str(cached.get("chat_id") or "")
-            info["default_chat_label"] = str(cached.get("label") or "")
+            raw_cid = str(cached.get("chat_id") or "")
+            clean_cid = _clean_chat_id(raw_cid)
+            if clean_cid:
+                info["default_chat_id"] = clean_cid
+                info["default_chat_label"] = str(cached.get("label") or "")
+            else:
+                cached_file.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -211,6 +216,23 @@ def get_aibot_status(refresh_identity: bool = False) -> dict[str, Any]:
     return info
 
 
+_INVALID_CHAT_IDS = {"id", "ids", "bot", "null", "none", "true", "false", "string", "object", "name", "名字", "身份", "机器人身份", "用户", "授权人"}
+
+
+def _clean_chat_id(v: str) -> str:
+    c = str(v or "").strip().strip("`\"'“”‘’<>，,。.;；：:")
+    if not c or c.lower() in _INVALID_CHAT_IDS:
+        return ""
+    # 有效 chat_id/userid 至少 4 位且包含数字或长度>=6，排除纯短英文单词
+    if len(c) < 4 or (c.isalpha() and len(c) < 8 and c.lower() in _INVALID_CHAT_IDS):
+        return ""
+    return c
+
+
+def _cached_target_path() -> Path:
+    return get_wecom_cli_config_dir() / "push_target_cache.json"
+
+
 def resolve_owner_chat_id() -> tuple[str, str]:
     """从 `wecom-cli identity whoami` 返回的身份上下文中解析授权人本人的 userid，用于私聊直推。"""
     code, out, err = run_wecom_cli(["identity", "whoami"], timeout=25)
@@ -218,26 +240,26 @@ def resolve_owner_chat_id() -> tuple[str, str]:
         return "", ""
     j = _extract_json(out) or {}
     ctx_text = str(j.get("extra_identity_context") or "") or out
-    # 尝试多种常见字段写法：user_id / userid / userId / 授权人ID / 用户ID
-    patterns = [
-        r'"user_id"\s*:\s*"([^"]+)"',
-        r'"userid"\s*:\s*"([^"]+)"',
-        r'"userId"\s*:\s*"([^"]+)"',
-        r"user_?id\s*[:=：]\s*[`\"'“]?([A-Za-z0-9_\-@.]{3,64})",
-        r"授权人[^:：\n]{0,12}[:：]\s*[`\"'“]?([A-Za-z0-9_\-@.]{3,64})",
-        r"(?:用户|成员)(?:的)?(?:ID|id|账号)\s*[:：是为]?\s*[`\"'“]?([A-Za-z0-9_\-@.]{3,64})",
-    ]
-    for pat in patterns:
-        for m in re.finditer(pat, ctx_text, re.I):
-            cid = m.group(1).strip()
-            # 排除常见非 userid 词
-            if cid.lower() not in ("null", "none", "true", "false", "string", "object", "number") and not cid.startswith("wo_"):
+
+    # 1) 官方 wecom-cli 实际格式：「授权真人用户身份：\n名字：xxx\nID：wosvgxEwAA...」
+    m_sec = re.search(r"授权(?:真人)?(?:用户)?身份\s*[:：]\s*([\s\S]*?)(?:\n\s*CLI|禁止将|</extra_identity_context>|$)", ctx_text)
+    search_scope = m_sec.group(1) if m_sec else ctx_text
+    m_id = re.search(r"(?:^|\n|\s)(?:ID|user_?id)\s*[:：]\s*[`\"'“]?([A-Za-z0-9_\-@.]{4,80})", search_scope, re.I)
+    m_name = re.search(r"名字\s*[:：]\s*([^\n]+)", search_scope)
+    if m_id:
+        cid = _clean_chat_id(m_id.group(1))
+        if cid:
+            label_name = (m_name.group(1).strip() if m_name else "")
+            label = f"我自己（{label_name} · 授权人私聊）" if label_name else "我自己（授权人私聊）"
+            return cid, label
+
+    # 2) 兼容 JSON 字段格式
+    for pat in [r'"user_id"\s*:\s*"([^"]+)"', r'"userid"\s*:\s*"([^"]+)"', r'"userId"\s*:\s*"([^"]+)"']:
+        m = re.search(pat, ctx_text, re.I)
+        if m:
+            cid = _clean_chat_id(m.group(1))
+            if cid:
                 return cid, "我自己（授权人私聊）"
-    # 退而求其次：企微成员 userid 常见带下划线或驼峰形式（如 ZhangSan01 / zhang_san），排除 Bot
-    for m in re.finditer(r"\b([A-Za-z][A-Za-z0-9_]{3,31})\b", ctx_text):
-        tok = m.group(1)
-        if tok.lower() not in ("true", "false", "null", "none", "string", "object", "bot", "markdown") and not tok.lower().startswith("bot"):
-            return tok, "我自己（授权人私聊）"
     return "", ""
 
 
@@ -276,8 +298,11 @@ def send_aibot_markdown(chat_id: str, title: str, markdown_text: str, timeout: i
     code, out, err = run_wecom_cli(["message", "aibot", "send", "--json", json.dumps(payload, ensure_ascii=False)], timeout=timeout)
     if code == 0:
         j = _extract_json(out)
-        if isinstance(j, dict) and isinstance(j.get("errcode"), int) and j.get("errcode") != 0:
-            return False, f"推送失败（errcode={j.get('errcode')}）：{j.get('errmsg') or ''}"
+        if isinstance(j, dict):
+            if j.get("success") is True:
+                return True, "推送成功（企业微信智能机器人已发送到你的私聊）"
+            if isinstance(j.get("errcode"), int) and j.get("errcode") != 0:
+                return False, f"推送失败（errcode={j.get('errcode')}）：{j.get('errmsg') or ''}"
         return True, "推送成功（企业微信智能机器人已发送）"
     return False, "推送失败：" + _extract_cli_error(out, err)
 
