@@ -1283,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                     if r.rule_id == "DUPLICATE_VOUCHER" and r.status == "REVIEW" and "发票号码" in (r.message or "")
                     and r.review_decision != "误报/不适用"
                 ]
-                if filt == "exception" and mm == 0:
+                if filt == "exception" and amount_status not in ("MISMATCH", "REVIEW", "ERROR", "PENDING"):
                     continue
                 if filt == "review" and not (rv > 0 or a.pipeline_status == "MANUAL_REVIEW"):
                     continue
@@ -1293,48 +1293,20 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 ab = _amount_brief(rs)
                 amount_status = ab.get("amount_status")
+                # 左侧列表标签口径统一跟随「金额核对」结果（与详情页金额卡片一致），
+                # 缺票提醒、重复附件、要素复核等非金额提示不改变左侧颜色标签（详情卡片及展开项中展示）。
                 if a.pipeline_status in ("PENDING", "DOWNLOADING", "DOWNLOAD_VERIFIED", "EXTRACTION_RUNNING", "DETAIL_CAPTURED") and amount_status not in ("PASS", "MISMATCH"):
                     code, label, reason = "gray", "解析中", "附件 OCR 解析中，解析完立即出金额结论"
-                elif mm > 0 or a.pipeline_status in ("FAILED", "BLOCKED"):
-                    code, label = "red", "存在差异"
-                    bits = []
-                    if amount_status == "MISMATCH":
-                        d = ab.get("amount_diff") or ""
-                        bits.append(f"金额差异（差额 ¥{d}）" if d else "金额不一致")
-                    elif mm > 0:
-                        bits.append(f"{mm} 项异常/缺失")
-                    if inv_warns:
-                        bits.append("有发票号码重复警告")
-                    if ab.get("amount_sheet_warning"):
-                        bits.append("有多工作表脏数据警告")
-                    if rv:
-                        bits.append(f"{rv} 项待复核")
-                    reason = "；".join(bits) or "存在异常/差异"
-                elif (
-                    rv > 0 or inv_warns or ab.get("amount_sheet_warning")
-                    or a.pipeline_status == "MANUAL_REVIEW"
-                    or amount_status in ("REVIEW", "ERROR", "", "PENDING")
-                    or sec > 0
-                ):
-                    code, label = "yellow", "可能有异常"
-                    bits = []
-                    if amount_status in ("REVIEW", "ERROR"):
-                        bits.append("金额待核对")
-                    if inv_warns:
-                        bits.append("发票号码重复警告")
-                    if ab.get("amount_sheet_warning"):
-                        bits.append("多工作表疑似历史/脏数据（金额按匹配表一致，请人工确认）")
-                    if rv:
-                        bits.append(f"{rv} 项待复核")
-                    if not bits:
-                        bits.append("有待确认项")
-                    reason = "；".join(bits)
+                elif amount_status == "MISMATCH":
+                    code, label = "red", "金额不一致"
+                    d = ab.get("amount_diff") or ""
+                    reason = f"金额差异（差额 ¥{d}）" if d else "申请金额与核对金额不一致"
                 elif amount_status == "PASS":
-                    code, label, reason = "green", "金额一致", "金额核对一致，无待处理异常"
-                elif a.pipeline_status in ("PENDING", "DOWNLOADING", "DOWNLOAD_VERIFIED", "EXTRACTION_RUNNING", "DETAIL_CAPTURED"):
-                    code, label, reason = "gray", "解析中", f"附件 OCR 解析中（{a.pipeline_status}）"
+                    code, label, reason = "green", "金额一致", "申请金额与核对金额一致"
+                elif amount_status == "NOT_APPLICABLE":
+                    code, label, reason = "yellow", "待确认", "金额不适用或待确认"
                 else:
-                    code, label, reason = "yellow", "待确认", "金额不适用或待核验"
+                    code, label, reason = "yellow", "待确认", "金额待核对"
                 out.append(
                     {
                         "id": a.id,

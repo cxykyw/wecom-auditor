@@ -714,14 +714,24 @@ class DuplicateVoucherRule:
                     "bbox_json": "[]",
                 }
             ]
+            # 区分「同一审批单内重复上传同一个文件（用户多传了一次副本）」与「跨不同审批单复用同一凭证」：
+            # 同单内重传副本只是附件冗余提醒，标 REVIEW 提示即可，不判金额违规；
+            # 跨不同审批单重复使用同一文件才标 MISMATCH（可能涉及重复报销）。
+            is_same_approval_only = all("同一审批内" in lbl for lbl in peer_labels) and len(peer_ids) == 1
+            dup_status = "REVIEW" if is_same_approval_only else "MISMATCH"
+            dup_msg = (
+                f"同一单据内重复上传了相同文件「{att.source_name}」（与 {', '.join(peer_labels)} 内容完全相同），核对金额时仅按一份计入，建议清理多余副本"
+                if is_same_approval_only else
+                f"附件「{att.source_name}」与 {', '.join(peer_labels)} 中的文件 SHA-256 完全相同，疑似跨单重复报销"
+            )
             findings.append(
                 Finding(
                     self.rule_id,
                     ver,
                     f"sha:{att.sha256[:16]}:{att.id}",
-                    "MISMATCH",
-                    "HIGH",
-                    f"附件「{att.source_name}」与 {', '.join(peer_labels)} 中的文件 SHA-256 完全相同，疑似重复凭证",
+                    dup_status,
+                    "MEDIUM" if is_same_approval_only else "HIGH",
+                    dup_msg,
                     {"sha256": att.sha256, "related_approvals": peer_labels},
                     ev,
                 )

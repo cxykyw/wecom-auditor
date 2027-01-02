@@ -519,19 +519,15 @@ function renderApprovalList(items) {
 function listStateOf(a) {
   if (a.list_status && a.list_status.code) return a.list_status;
   const am = a.amount_status || '';
-  const invWarn = !!a.invoice_warning;
-  const sheetWarn = !!a.amount_sheet_warning;
-  if ((a.exception_count || 0) > 0 || ['FAILED', 'BLOCKED'].includes(a.pipeline_status) || am === 'MISMATCH') {
-    const diff = am === 'MISMATCH' && a.amount_diff ? `金额差异（差额 ¥${a.amount_diff}）` : '';
-    const why = [diff, invWarn ? '有发票号码重复警告' : '', (a.review_count || 0) > 0 ? `${a.review_count} 项待复核` : ''].filter(Boolean).join('；');
-    return { code: 'red', label: '存在差异', reason: why || '存在异常/差异' };
+  if (['PENDING', 'DOWNLOADING', 'DOWNLOAD_VERIFIED', 'EXTRACTION_RUNNING', 'DETAIL_CAPTURED'].includes(a.pipeline_status) && am !== 'PASS' && am !== 'MISMATCH') {
+    return { code: 'gray', label: '解析中', reason: '附件解析中' };
   }
-  if ((a.review_count || 0) > 0 || invWarn || sheetWarn || a.pipeline_status === 'MANUAL_REVIEW' || ['REVIEW', 'ERROR', '', 'PENDING'].includes(am)) {
-    const why = [sheetWarn ? '多工作表疑似历史/脏数据（金额按匹配表一致，请人工确认）' : '', invWarn ? '发票号码重复警告' : '', (a.review_count || 0) > 0 ? `${a.review_count} 项待复核` : '', am === 'REVIEW' ? '金额待核对' : ''].filter(Boolean).join('；');
-    return { code: 'yellow', label: '可能有异常', reason: why || '有待确认项' };
+  if (am === 'MISMATCH') {
+    const diff = a.amount_diff ? `金额差异（差额 ¥${a.amount_diff}）` : '申请金额与核对金额不一致';
+    return { code: 'red', label: '金额不一致', reason: diff };
   }
-  if (am === 'PASS') return { code: 'green', label: '金额一致', reason: '金额核对一致，无待处理异常' };
-  return { code: 'yellow', label: '可能有异常', reason: '金额不适用或尚未核验' };
+  if (am === 'PASS') return { code: 'green', label: '金额一致', reason: '申请金额与核对金额一致' };
+  return { code: 'yellow', label: '待确认', reason: '金额待核对' };
 }
 
 function amountListTagHtml(a) {
